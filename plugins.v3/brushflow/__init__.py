@@ -241,7 +241,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "站点刷流"
     plugin_desc = "自动托管多个站点刷流任务，并独立调度、统计与诊断。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.1.20"
+    plugin_version = "6.1.21"
     plugin_author = "jxxghp,InfinityPacer,Seed680"
     author_url = "https://github.com/InfinityPacer"
     plugin_config_prefix = "brushflow_"
@@ -1605,7 +1605,12 @@ class BrushFlow(_PluginBase):
             if report["subscription_excluded"]:
                 report["reason_counts"]["命中订阅内容"] = report["subscription_excluded"]
         report["candidate_count"] = len(torrents)
-        torrents.sort(key=lambda item: item.pubdate or "", reverse=True)
+
+        def published(item: TorrentInfo) -> float:
+            stamp = self._publication_timestamp(item.pubdate, task.timezone_offset)
+            return stamp if stamp is not None else float("-inf")
+
+        torrents.sort(key=published, reverse=True)
         seeding_size = self.__calculate_seeding_torrents_size(torrent_tasks)
         for torrent in torrents:
             passed, reason = self.__evaluate_pre_conditions_for_brush(include_network_conditions=False)
@@ -1966,7 +1971,11 @@ class BrushFlow(_PluginBase):
             if len(seeder_range) > 1 and not seeder_range[0] <= seeders <= seeder_range[1]:
                 return False, "做种人数不在范围内"
         if task.pubtime:
-            pubdate_minutes = self.__get_pubminutes(torrent.pubdate) - task.timezone_offset * 60
+            published_at = self._publication_timestamp(torrent.pubdate, task.timezone_offset)
+            now = time.time()
+            if published_at is None or published_at > now:
+                return False, "发布时间未知或晚于当前时间"
+            pubdate_minutes = (now - published_at) / 60
             pubtime_range = [float(value) for value in task.pubtime.split("-")]
             if len(pubtime_range) == 1 and pubdate_minutes > pubtime_range[0]:
                 return False, "发布时间超过上限"
@@ -3426,16 +3435,19 @@ class BrushFlow(_PluginBase):
         return total_count
 
     @staticmethod
-    def __get_pubminutes(pubdate: str) -> float:
-        """计算站点发布时间距当前时间的分钟数"""
-        if not pubdate:
-            return 0
+    def _publication_timestamp(pubdate: Optional[str], timezone_offset: float) -> Optional[float]:
+        """有明确偏移时按绝对时刻计算，只有无时区的旧时间文本才应用任务偏移。"""
+        if not isinstance(pubdate, str) or not pubdate:
+            return None
         try:
-            publish_time = datetime.strptime(pubdate.replace("T", " ").replace("Z", ""), "%Y-%m-%d %H:%M:%S")
-            return (datetime.now() - publish_time).total_seconds() / 60
-        except (TypeError, ValueError) as err:
-            logger.error(f"解析发布时间 {pubdate} 失败：{str(err)}")
-            return 0
+            if re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}(?::?[0-5]\d)?)", pubdate
+            ):
+                return datetime.fromisoformat(pubdate).timestamp()
+            local = datetime.strptime(pubdate.replace("T", " "), "%Y-%m-%d %H:%M:%S")
+            return (local + timedelta(hours=timezone_offset)).timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
 
     def __filter_torrents_by_tag(self, torrents: List[Any], exclude_tag: Optional[str]) -> List[Any]:
         """过滤包含任一删除排除标签的种子"""
