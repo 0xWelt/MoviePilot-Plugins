@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 from . import binding as b
+from .resources import Ledger
 
 
 def _host(value):
@@ -34,12 +35,14 @@ class Dual:
     def __init__(self, root, rows, services):
         self.root, self.rows, self.services = root, rows, services
         self.version = None
+        self.ledger = Ledger(root / "resources.sqlite3")
 
     @contextmanager
     def snapshot(self):
         with b.authority(self.root, seen=self.version) as (record, check):
             _, digest = check()
-            self.version = (record["revision"], digest)
+            self.ledger.inspect()
+            self.version = self.ledger.observe(record, digest, readonly=True)
             clients = b.clients(record, self.rows(), self.services())
             check()
             yield record, clients, check

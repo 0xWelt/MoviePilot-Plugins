@@ -10,6 +10,8 @@ import pytest
 
 from app.plugins.iyuuautoseed import IYUUAutoSeed, binding as b
 from app.plugins.iyuuautoseed.dual import Dual
+from app.plugins.iyuuautoseed.resources import Ledger, aliases
+from app.plugins.iyuuautoseed.shared_files import checked_files, layout, package, reuse
 from app.plugins.iyuuautoseed.iyuu_helper import IyuuHelper
 
 
@@ -58,6 +60,7 @@ def test_protocol_bytes():
     base = Path(b.__file__).parent
     sibling = Path("plugins.v3/brushflow")
     for name, digest in {
+        "resources.py": "739e01e509cb852a47fd2d2acb3a5653f034ab28cf89f405d6321e37457ffdcd",
         "binding.py": "2368d6f3db66b180a1e5e662d3bc0b40ab66cd9300e7e7119cffe438880dbd46",
     }.items():
         content = (base / name).read_bytes()
@@ -74,6 +77,7 @@ def pair(tmp_path, monkeypatch):
     publish(root, data)
     monkeypatch.setattr(b, "DEPLOYMENTS", root / "deployments.json")
     b.DEPLOYMENTS.write_text('{"proof-0":"unit-0","proof-1":"unit-1"}')
+    Ledger.initialize(root / "resources.sqlite3")
     return Dual(root, lambda: rows, lambda: services), data, rows, services
 
 
@@ -145,3 +149,97 @@ def test_strict_catalog_rejects_stale_duplicate_and_full_fallback():
     helper._IyuuHelper__reseed_index = Mock(return_value=(None, "empty", 404))
     helper.get_seed_info(["a"*40])
     assert not helper.fallback_attempted
+
+
+@pytest.fixture
+def shared(pair):
+    dual, data, rows, services = pair
+    root = dual.root
+    base = root / "files"
+    base.mkdir()
+    (base / "file").write_bytes(b"data")
+    view = root.with_name(root.name + "-ro")
+    data["readViews"] = [dict(root=str(view), sourceRoot=str(root))]
+    for ref, backend in data["backends"].items():
+        backend["mountEvidence"].append(dict(root=str(view), readOnly=True))
+        data["scopes"].append(dict(root=str(view / "files"), backendProofRef=ref,
+                                   mode="coordinated", ops=["read"]))
+    publish(root, data)
+    plan(dual)
+    dual.ledger.observe(*b.load_binding(root))
+    return dual, data, services, base, view / "files"
+
+
+def torrent_bytes():
+    from torrentool.api import Bencode
+    return Bencode.encode({"info": {"name": "file", "length": 4, "pieces": b"x"*20, "piece length": 4}})
+
+
+def _fight(path, keys, mode):
+    try:
+        Ledger(path).reserve("writer", "other", 7, keys, mode)
+    except b.Blocked:
+        return
+    raise AssertionError("未保护共享文件")
+
+
+@pytest.mark.parametrize("mode", ["delete", "write"])
+def test_process_protection(shared, mode):
+    import multiprocessing
+    dual, data, _, base, view = shared
+    _, files, count, size = package(torrent_bytes())
+    assert (files, count, size) == ((("file", 4),), 1, 4)
+    original = layout(data, "node-0", base, files, target=False)
+    target = reuse(data, "node-0", "node-1", original, files)
+    assert target.base == view and target.identity == original.identity
+    dual.ledger.reserve("reader", "iyuu", 7, target.keys | aliases("b"*40), "read", read_only=True)
+    worker = multiprocessing.get_context("fork").Process(target=_fight, args=(
+        dual.ledger.path, original.keys | aliases("c"*40), mode))
+    worker.start()
+    worker.join(10)
+    assert worker.exitcode == 0
+    assert [row["op"] for row in Ledger(dual.ledger.path).inspect()] == ["reader"]
+
+
+@pytest.mark.parametrize("fault", ["suffix", "moved", "wrong_size", "replaced", "alias", "link",
+                                   "nested", "skip", "incomplete", "index", "escape", "different"])
+def test_physical_scope(shared, fault):
+    dual, record, _, base, view = shared
+    path = base / "file"
+    row = dict(name="file", size=4, priority=1, index=0, progress=1)
+    source = layout(record, "node-0", base, checked_files([row], complete=True), target=False)
+    if fault == "suffix":
+        (base / "file.!qB").touch()
+    if fault in {"moved", "replaced", "link"}:
+        path.rename(base / "old")
+        if fault == "replaced":
+            path.write_bytes(b"data")
+        if fault == "link":
+            path.symlink_to(base / "old")
+    if fault == "wrong_size":
+        path.write_bytes(b"bad")
+    if fault == "alias":
+        (base / "other").hardlink_to(path)
+    if fault == "nested":
+        record["backends"]["proof-1"]["mountEvidence"].append(dict(root=str(view), readOnly=False))
+    if fault == "skip":
+        row["priority"] = 0
+    if fault == "index":
+        row["index"] = 1
+    if fault == "incomplete":
+        row["progress"] = 0.9
+    if fault in {"escape", "different"}:
+        row["name"] = "../file" if fault == "escape" else "renamed"
+    with pytest.raises((b.Blocked, FileNotFoundError)):
+        reuse(record, "node-0", "node-1", source, checked_files([row], complete=True))
+
+
+def test_no_automatic_migration(pair):
+    import sqlite3
+    dual, *_ = pair
+    with sqlite3.connect(dual.ledger.path) as db:
+        db.execute("DROP TABLE submissions")
+    before = dual.ledger.path.read_bytes()
+    with pytest.raises(b.Blocked):
+        plan(dual)
+    assert dual.ledger.path.read_bytes() == before
