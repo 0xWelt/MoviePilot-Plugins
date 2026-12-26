@@ -28,6 +28,8 @@ class BrushTaskPayload(BaseModel):
     notify: bool = True
     site_id: int = Field(..., gt=0)
     downloader: str = Field(..., min_length=1, max_length=80)
+    # 仅显式提交实例键时选择双端，旧表单不得清除已有绑定。
+    instance_key: Optional[str] = Field(None, strict=True, min_length=1, max_length=128)
     brush_interval: int = Field(10, ge=1, le=1440)
     check_interval: int = Field(5, ge=1, le=1440)
     cron: Optional[str] = None

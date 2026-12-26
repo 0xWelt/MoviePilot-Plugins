@@ -248,14 +248,16 @@ def clients(binding, rows, services):
     return result
 
 
-def route(binding, task):
+def route(binding, task, operation="write"):
     """只解析已由发布方授权且任务显式固定的目标。"""
     for role in binding["roles"].values():
         if role["instanceKey"] == task.instance_key:
             require(task.downloader == role["lookupName"] and task.site_id in role["siteIds"])
             path = canonical(task.save_path)
             require(path.is_relative_to(canonical(role["containerRoot"])))
-            require(path.resolve(strict=True) == path and path.is_dir() and os.access(path, os.R_OK | os.W_OK | os.X_OK))
+            require(path.resolve(strict=True) == path and path.is_dir())
+            require(os.access(path, os.R_OK | os.X_OK | (0 if operation == "read" else os.W_OK)))
+            scope(binding, role, [path], operation, recursive=False)
             return role
     raise Blocked("任务未绑定已核验实例")
 
@@ -272,18 +274,20 @@ def ownership(record, snapshots, torrent_hash):
     return "bound", matches[0]
 
 
-def scope(binding, role, paths, operation):
-    """逐项校验实际作用范围，目录操作不得越过更窄的授权边界。"""
+def scope(binding, role, paths, operation, *, recursive=True):
+    """同一端按最具体路径授权。递归操作还须覆盖所有更窄的子范围。"""
     require(operation in {"read", "write", "delete"} and paths)
-    for path in paths:
-        path = canonical(str(path))
-        require(path.is_relative_to(canonical(role["containerRoot"])))
-        covered = False
-        for entry in binding["scopes"]:
-            if entry["backendProofRef"] != role["backendProofRef"]:
-                continue
+    ranges = {}
+    for entry in binding["scopes"]:
+        if entry["backendProofRef"] == role["backendProofRef"]:
             root = canonical(entry["root"])
-            if path.is_relative_to(root) or root.is_relative_to(path):
-                require(operation in entry["ops"], "操作未获隔离授权")
-                covered |= path.is_relative_to(root)
-        require(covered, "缺少写删隔离证明")
+            require(root not in ranges)
+            ranges[root] = entry["ops"]
+    for value in paths:
+        path = canonical(str(value))
+        require(path.is_relative_to(canonical(role["containerRoot"])))
+        match = next((p for p in (path, *path.parents) if p in ranges), None)
+        require(match and operation in ranges[match], "缺少操作范围证明")
+        if recursive:
+            require(all(operation in ops for root, ops in ranges.items() if root.is_relative_to(path)),
+                    "操作包含受保护子目录")
