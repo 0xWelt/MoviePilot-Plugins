@@ -125,7 +125,7 @@ def preview(plugin, task):
     return plugin.preview_rules(BrushTaskPayload.model_validate(task.to_dict())).data
 
 
-@pytest.mark.parametrize("manual,expected", [(None, 1464), (1024, 1024), (2000, 1464)])
+@pytest.mark.parametrize("manual,expected", [(None, 1500000), (1024, 1048576), (2000, 1500000)])
 def test_single_preview_submit(strict, monkeypatch, tmp_path, manual, expected):
     plugin, task, torrent, qb, chain, _ = strict
     setup_rules(monkeypatch, tmp_path, task)
@@ -133,14 +133,15 @@ def test_single_preview_submit(strict, monkeypatch, tmp_path, manual, expected):
     before = copy.deepcopy(task.to_dict())
     result = preview(plugin, task)
     assert preview(plugin, task) == result
-    assert not result["blocked"] and result["upload"] == expected
+    assert not result["blocked"] and result["submit_limit"] == expected
+    assert result["upload"] == expected // 1024
     assert any("15%" in text for text in result["notes"])
     chain.download_torrent.assert_not_called()
     qb.add_torrent.assert_not_called()
     qb.add_torrent.return_value = (True, [])
     qb.get_torrent_id_by_tag.return_value = "pending"
     assert plugin._BrushFlow__download(torrent, {}) == "pending"
-    assert qb.add_torrent.call_args.kwargs["upload_limit"] == expected * 1024
+    assert qb.add_torrent.call_args.kwargs["upload_limit"] == expected
     assert plugin._current_task_data("torrents")["pending"]["hit_and_run"] is True
     assert task.to_dict() == before and not (tmp_path / "dual-qb").exists()
 
@@ -165,7 +166,7 @@ def test_block_before_request(strict, monkeypatch, tmp_path, change):
     if change == "account":
         rows[0]["scope"] = "account"
     if change == "unsafe":
-        rows[0].update(value=1023, unit="B/s")
+        rows[0].update(value=0.5, unit="B/s")
     if change == "not-strict":
         task.strict_admission = False
     if change == "missing-time":
@@ -187,7 +188,7 @@ def test_manual_does_not_read(strict, monkeypatch):
     plugin, task, torrent, qb, chain, _ = strict
     monkeypatch.setattr(mod, "read_site_rules", lambda *a, **kw: pytest.fail("手动不能读站规"))
     task.up_speed = 99
-    assert preview(plugin, task) is None
+    assert preview(plugin, task)["submit_limit"] == 99 * 1024
     qb.add_torrent.return_value = (True, [])
     qb.get_torrent_id_by_tag.return_value = "pending"
     assert plugin._BrushFlow__download(torrent, {}) == "pending"

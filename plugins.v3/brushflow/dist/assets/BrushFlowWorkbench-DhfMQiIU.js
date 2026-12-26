@@ -12,16 +12,19 @@ const _hoisted_5$1 = { class: "editor-section" };
 const _hoisted_6$1 = { class: "editor-section" };
 const _hoisted_7$1 = { class: "editor-switches" };
 const _hoisted_8$1 = { key: 0 };
-const _hoisted_9$1 = { class: "editor-section" };
-const _hoisted_10$1 = { class: "editor-section" };
-const _hoisted_11$1 = { class: "editor-section" };
+const _hoisted_9$1 = { key: 1 };
+const _hoisted_10$1 = { key: 2 };
+const _hoisted_11$1 = { key: 3 };
 const _hoisted_12$1 = { class: "editor-section" };
-const _hoisted_13$1 = { class: "editor-section__head" };
-const _hoisted_14$1 = { class: "text-subtitle-1 font-weight-medium" };
-const _hoisted_15$1 = { class: "text-body-2 text-medium-emphasis" };
-const _hoisted_16$1 = { class: "editor-section" };
-const _hoisted_17$1 = { class: "editor-section" };
-const _hoisted_18$1 = { class: "editor-switches" };
+const _hoisted_13$1 = { class: "editor-section" };
+const _hoisted_14$1 = { class: "editor-section" };
+const _hoisted_15$1 = { class: "editor-section" };
+const _hoisted_16$1 = { class: "editor-section__head" };
+const _hoisted_17$1 = { class: "text-subtitle-1 font-weight-medium" };
+const _hoisted_18$1 = { class: "text-body-2 text-medium-emphasis" };
+const _hoisted_19$1 = { class: "editor-section" };
+const _hoisted_20$1 = { class: "editor-section" };
+const _hoisted_21$1 = { class: "editor-switches" };
 
 const {computed: computed$1,ref: ref$1,watch: watch$1} = await importShared('vue');
 
@@ -469,7 +472,7 @@ return (_ctx, _cache) => {
                       _createVNode$1(_component_VWindowItem, { value: "selection" }, {
                         default: _withCtx$1(() => [
                           _createElementVNode$1("section", _hoisted_6$1, [
-                            _cache[64] || (_cache[64] = _createElementVNode$1("header", { class: "editor-section__head" }, [
+                            _cache[63] || (_cache[63] = _createElementVNode$1("header", { class: "editor-section__head" }, [
                               _createElementVNode$1("div", null, [
                                 _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "来源与促销"),
                                 _createElementVNode$1("div", { class: "text-body-2 text-medium-emphasis" }, "沿用站点列表页或 RSS 获取链路")
@@ -557,46 +560,49 @@ return (_ctx, _cache) => {
                                 inset: ""
                               }, null, 8, ["modelValue"])
                             ]),
-                            (localTask.value.smart_mode)
-                              ? (_openBlock$1(), _createElementBlock$1(_Fragment$1, { key: 0 }, [
-                                  _createVNode$1(_component_VBtn, {
-                                    variant: "tonal",
-                                    loading: pending.value,
-                                    disabled: !localTask.value.site_id,
-                                    onClick: preview
-                                  }, {
-                                    default: _withCtx$1(() => [...(_cache[61] || (_cache[61] = [
-                                      _createTextVNode$1(" 预览生效设置 ", -1)
-                                    ]))]),
-                                    _: 1
-                                  }, 8, ["loading", "disabled"]),
-                                  (decision.value)
-                                    ? (_openBlock$1(), _createBlock$1(_component_VAlert, {
-                                        key: 0,
-                                        type: decision.value.blocked.length ? 'warning' : 'info',
-                                        variant: "tonal",
-                                        density: "compact"
-                                      }, {
-                                        default: _withCtx$1(() => [
-                                          _createElementVNode$1("div", null, "单种上传（KiB/s） · 手填 " + _toDisplayString$1(localTask.value.up_speed || '未设') + " · 生效 " + _toDisplayString$1(decision.value.upload ?? '未派生'), 1),
-                                          (decision.value.label)
-                                            ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_8$1, "已核免考核标签 · " + _toDisplayString$1(decision.value.label), 1))
-                                            : _createCommentVNode$1("", true),
-                                          (_openBlock$1(true), _createElementBlock$1(_Fragment$1, null, _renderList$1(decision.value.notes, (line, i) => {
-                                            return (_openBlock$1(), _createElementBlock$1("div", { key: i }, _toDisplayString$1(line), 1))
-                                          }), 128)),
-                                          (_openBlock$1(true), _createElementBlock$1(_Fragment$1, null, _renderList$1(decision.value.blocked, (line, i) => {
-                                            return (_openBlock$1(), _createElementBlock$1("div", {
-                                              key: 'block' + i
-                                            }, "暂停新增 · " + _toDisplayString$1(line), 1))
-                                          }), 128))
-                                        ]),
-                                        _: 1
-                                      }, 8, ["type"]))
-                                    : _createCommentVNode$1("", true),
-                                  _cache[62] || (_cache[62] = _createElementVNode$1("div", { class: "text-caption" }, "仅在严格准入下新增。执行时重新核实，不更改手填设置、路由和任务开关。", -1))
-                                ], 64))
+                            _createVNode$1(_component_VBtn, {
+                              variant: "tonal",
+                              loading: pending.value,
+                              disabled: !localTask.value.site_id,
+                              onClick: preview
+                            }, {
+                              default: _withCtx$1(() => [...(_cache[61] || (_cache[61] = [
+                                _createTextVNode$1(" 预览生效设置 ", -1)
+                              ]))]),
+                              _: 1
+                            }, 8, ["loading", "disabled"]),
+                            (decision.value)
+                              ? (_openBlock$1(), _createBlock$1(_component_VAlert, {
+                                  key: 0,
+                                  type: decision.value.blocked.length ? 'warning' : 'info',
+                                  variant: "tonal",
+                                  density: "compact"
+                                }, {
+                                  default: _withCtx$1(() => [
+                                    (localTask.value.smart_mode)
+                                      ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_8$1, "站规单种上限 " + _toDisplayString$1(decision.value.rule_bps ? decision.value.rule_bps + ' B/s' : '未确认'), 1))
+                                      : _createCommentVNode$1("", true),
+                                    _createElementVNode$1("div", null, "手填 " + _toDisplayString$1(localTask.value.up_speed ? localTask.value.up_speed + ' KiB/s' : '未设'), 1),
+                                    _createElementVNode$1("div", null, "单种上限 " + _toDisplayString$1(decision.value.torrent_bps ? decision.value.torrent_bps + ' B/s' : '未派生'), 1),
+                                    (!decision.value.blocked.length)
+                                      ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_9$1, "预计提交上限 " + _toDisplayString$1(decision.value.submit_limit ? decision.value.submit_limit + ' ' + decision.value.submit_unit : '不指定单种上限'), 1))
+                                      : (_openBlock$1(), _createElementBlock$1("div", _hoisted_10$1, "本次不提交")),
+                                    (decision.value.label)
+                                      ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_11$1, "已核免考核标签 · " + _toDisplayString$1(decision.value.label), 1))
+                                      : _createCommentVNode$1("", true),
+                                    (_openBlock$1(true), _createElementBlock$1(_Fragment$1, null, _renderList$1(decision.value.notes, (line, i) => {
+                                      return (_openBlock$1(), _createElementBlock$1("div", { key: i }, _toDisplayString$1(line), 1))
+                                    }), 128)),
+                                    (_openBlock$1(true), _createElementBlock$1(_Fragment$1, null, _renderList$1(decision.value.blocked, (line, i) => {
+                                      return (_openBlock$1(), _createElementBlock$1("div", {
+                                        key: 'block' + i
+                                      }, "暂停新增 · " + _toDisplayString$1(line), 1))
+                                    }), 128))
+                                  ]),
+                                  _: 1
+                                }, 8, ["type"]))
                               : _createCommentVNode$1("", true),
+                            _cache[64] || (_cache[64] = _createElementVNode$1("div", { class: "text-caption" }, "执行时重新核实，不更改手填设置、路由和任务开关。", -1)),
                             (localTask.value.strict_admission)
                               ? (_openBlock$1(), _createElementBlock$1(_Fragment$1, { key: 1 }, [
                                   _createVNode$1(_component_VAlert, {
@@ -604,7 +610,7 @@ return (_ctx, _cache) => {
                                     variant: "tonal",
                                     density: "compact"
                                   }, {
-                                    default: _withCtx$1(() => [...(_cache[63] || (_cache[63] = [
+                                    default: _withCtx$1(() => [...(_cache[62] || (_cache[62] = [
                                       _createTextVNode$1(" 仅允许免费种子，必须排除订阅。全站考核需关闭排除 H&R，已有一项即暂停新增。其他任务需排除 H&R 且有明确的免考核标签。 ", -1)
                                     ]))]),
                                     _: 1
@@ -628,7 +634,7 @@ return (_ctx, _cache) => {
                                 ], 64))
                               : _createCommentVNode$1("", true)
                           ]),
-                          _createElementVNode$1("section", _hoisted_9$1, [
+                          _createElementVNode$1("section", _hoisted_12$1, [
                             _cache[65] || (_cache[65] = _createElementVNode$1("header", { class: "editor-section__head" }, [
                               _createElementVNode$1("div", null, [
                                 _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "候选过滤"),
@@ -728,7 +734,7 @@ return (_ctx, _cache) => {
                       }),
                       _createVNode$1(_component_VWindowItem, { value: "limits" }, {
                         default: _withCtx$1(() => [
-                          _createElementVNode$1("section", _hoisted_10$1, [
+                          _createElementVNode$1("section", _hoisted_13$1, [
                             _cache[66] || (_cache[66] = _createElementVNode$1("header", { class: "editor-section__head" }, [
                               _createElementVNode$1("div", null, [
                                 _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "新增任务上限"),
@@ -805,7 +811,7 @@ return (_ctx, _cache) => {
                               _: 1
                             })
                           ]),
-                          _createElementVNode$1("section", _hoisted_11$1, [
+                          _createElementVNode$1("section", _hoisted_14$1, [
                             _cache[67] || (_cache[67] = _createElementVNode$1("header", { class: "editor-section__head" }, [
                               _createElementVNode$1("div", null, [
                                 _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "单种限速"),
@@ -825,6 +831,7 @@ return (_ctx, _cache) => {
                                       modelModifiers: { number: true },
                                       type: "number",
                                       min: "0",
+                                      step: "any",
                                       label: "上传限速（KiB/s）"
                                     }, null, 8, ["modelValue"])
                                   ]),
@@ -855,11 +862,11 @@ return (_ctx, _cache) => {
                       }),
                       _createVNode$1(_component_VWindowItem, { value: "delete" }, {
                         default: _withCtx$1(() => [
-                          _createElementVNode$1("section", _hoisted_12$1, [
-                            _createElementVNode$1("header", _hoisted_13$1, [
+                          _createElementVNode$1("section", _hoisted_15$1, [
+                            _createElementVNode$1("header", _hoisted_16$1, [
                               _createElementVNode$1("div", null, [
-                                _createElementVNode$1("div", _hoisted_14$1, _toDisplayString$1(__props.globalDynamicDelete ? '全局删种托管' : '删除模式'), 1),
-                                _createElementVNode$1("div", _hoisted_15$1, _toDisplayString$1(__props.globalDynamicDelete ? '选择此任务是否参加全局阈值兜底淘汰' : '动态模式会在超过体积阈值后按现有算法托管删种'), 1)
+                                _createElementVNode$1("div", _hoisted_17$1, _toDisplayString$1(__props.globalDynamicDelete ? '全局删种托管' : '删除模式'), 1),
+                                _createElementVNode$1("div", _hoisted_18$1, _toDisplayString$1(__props.globalDynamicDelete ? '选择此任务是否参加全局阈值兜底淘汰' : '动态模式会在超过体积阈值后按现有算法托管删种'), 1)
                               ])
                             ]),
                             _createVNode$1(_component_VBtnToggle, {
@@ -904,7 +911,7 @@ return (_ctx, _cache) => {
                                 }))
                               : _createCommentVNode$1("", true)
                           ]),
-                          _createElementVNode$1("section", _hoisted_16$1, [
+                          _createElementVNode$1("section", _hoisted_19$1, [
                             _cache[68] || (_cache[68] = _createElementVNode$1("header", { class: "editor-section__head" }, [
                               _createElementVNode$1("div", null, [
                                 _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "触发条件"),
@@ -1055,7 +1062,7 @@ return (_ctx, _cache) => {
                       }),
                       _createVNode$1(_component_VWindowItem, { value: "advanced" }, {
                         default: _withCtx$1(() => [
-                          _createElementVNode$1("section", _hoisted_17$1, [
+                          _createElementVNode$1("section", _hoisted_20$1, [
                             _cache[69] || (_cache[69] = _createElementVNode$1("header", { class: "editor-section__head" }, [
                               _createElementVNode$1("div", null, [
                                 _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "下载器适配"),
@@ -1109,7 +1116,7 @@ return (_ctx, _cache) => {
                               ]),
                               _: 1
                             }),
-                            _createElementVNode$1("div", _hoisted_18$1, [
+                            _createElementVNode$1("div", _hoisted_21$1, [
                               _createVNode$1(_component_VSwitch, {
                                 modelValue: localTask.value.site_skip_tips,
                                 "onUpdate:modelValue": _cache[48] || (_cache[48] = $event => ((localTask.value.site_skip_tips) = $event)),
@@ -1189,7 +1196,7 @@ return (_ctx, _cache) => {
 }
 
 };
-const TaskEditorDialog = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-27c29c86"]]);
+const TaskEditorDialog = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-2b825897"]]);
 
 const {resolveComponent:_resolveComponent,createVNode:_createVNode,createElementVNode:_createElementVNode,toDisplayString:_toDisplayString,createTextVNode:_createTextVNode,withCtx:_withCtx,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,mergeProps:_mergeProps,createElementBlock:_createElementBlock,unref:_unref,renderList:_renderList,Fragment:_Fragment,normalizeClass:_normalizeClass,normalizeStyle:_normalizeStyle} = await importShared('vue');
 

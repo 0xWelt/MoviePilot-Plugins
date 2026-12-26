@@ -15,6 +15,7 @@ from torrentool.api import Bencode, Torrent
 from .binding import (Blocked, authority, canonical, clients, host_path, load_binding, normalized, ownership,
                       positive, require, route, scope, text)
 from .preview import sample_upload
+from .smart import manual_bps, submission_limit
 from .resources import Ledger, aliases, intersects, resources
 
 SLOT = ("slot", "brushflow", "admission")
@@ -145,6 +146,13 @@ class Router:
             check()
             yield binding, version, role, current, live, check
 
+    def preview_role(self, task):
+        """只核本地发布的角色上限；提交时另验下载器实时总限。"""
+        self.verify_task(task)
+        with authority(self.root) as (record, check):
+            self.ledger.observe(*check(), readonly=True)
+            return route(record, task)
+
     @staticmethod
     def verify_task(task):
         require(task.strict_admission and task.instance_key and task.except_subscribe
@@ -239,11 +247,6 @@ class Router:
                 app._save_current_task_data("torrents", records)
                 require(app._current_task_data("torrents") == records)
                 require([r["op"] for r in self.ledger.inspect(keys | {SLOT})] == [op])
-                upload = decision.upload if decision else task.up_speed
-                limit = int(upload * 1024) if upload else None
-                require(limit is None or limit > 0)
-                if role["uploadLimitBps"]:
-                    limit = min(limit or role["uploadLimitBps"], role["uploadLimitBps"])
                 # 订阅解析和持久化可能耗时。提交前重核配置、两端实际连接及路径。
                 latest = clients(binding, self.rows(), self.services())
                 require(all(latest[k].instance is current[k].instance for k in current))
@@ -254,6 +257,8 @@ class Router:
                 require(app._evaluate_site_ratio_control(task)[0])
                 latest_rules = app._site_decision(task)
                 require(latest_rules == decision and not app._strict_candidate(task, torrent, latest_rules))
+                limit = submission_limit(decision.bps if decision else manual_bps(task.up_speed),
+                                         qb=True, role=role)
                 check()
                 require(qb.supports_guard_claim() is True)
                 self.ledger.transition(op, token, "reserved", "sending", owner=owner, revision=version[0])
