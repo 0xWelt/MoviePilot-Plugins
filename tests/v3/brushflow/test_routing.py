@@ -503,8 +503,17 @@ def test_shared_read_requires_stable_live_selection(dual, change):
 
 
 @pytest.mark.parametrize("case", ["leaf", "ordinary", "missing", "changed", "partial", "ancestor"])
-def test_preview_peer_file_snapshots(dual, case):
+@pytest.mark.parametrize("via_view", [True, False])
+def test_preview_peer_file_snapshots(dual, case, via_view):
     d = dual
+    if via_view:
+        view = d.folder.parent.with_name("data-ro")
+        d.binding["readViews"] = [dict(root=str(view), sourceRoot=str(d.folder.parent))]
+        for ref, backend in d.binding["backends"].items():
+            backend["mountEvidence"].append(dict(root=str(view), readOnly=True))
+            d.binding["scopes"].append(dict(root=str(view / "new"), backendProofRef=ref,
+                                            mode="coordinated", ops=["read"]))
+        publish(d.home, d.binding)
     assert send(d)
     item = visible(d)
     assert check(d)["result"] == "completed"
@@ -530,6 +539,9 @@ def test_preview_peer_file_snapshots(dual, case):
     digest = "b"*40
     remote = dict(item, hash=digest, infohash_v1=digest, tags="", total_size=16*len(rows),
                   content_path=str(root), save_path=str(base))
+    if via_view:
+        remote.update(content_path=str(view / root.relative_to(d.folder.parent)),
+                      save_path=str(view / base.relative_to(d.folder.parent)))
     d.a.qbc.torrents_info.return_value = [remote]
     d.a.qbc.torrents_files.return_value = None if case == "missing" else rows
     if case == "changed":

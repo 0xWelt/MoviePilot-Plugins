@@ -196,6 +196,11 @@ def test_v1_wire_bytes(tmp_path, monkeypatch):
             assert role["endpointRef"] == b.endpoint_ref(b.endpoint(f"https://qb-{suffix}.example.invalid"))
             b.scope(record, role, [f"/data/{suffix}/file"], "write")
             b.scope(record, role, ["/data/shared/file"], "read")
+            if name == "primary":
+                with pytest.raises(b.Blocked):
+                    b.static_read(record, role, ["/data/shared/file"])
+            else:
+                b.static_read(record, role, ["/data/shared/file"])
             with pytest.raises(b.Blocked):
                 b.scope(record, role, ["/data/shared/file"], "write")
         recheck()
