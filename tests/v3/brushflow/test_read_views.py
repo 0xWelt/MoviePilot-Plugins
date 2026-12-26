@@ -55,6 +55,7 @@ def test_both_roles(view, source, target):
     ledger.transition("job", token, "reserved", "sending", **auth)
     with b.authority(ledger.path.parent):
         ledger.consume_submission("job", token, **auth, keys=keys, mode="read", detail=detail, paused=True)
+    ledger.transition("job", token, "sending", "checking", **auth)
     ledger.reconcile("job", dict(**auth, keys=keys, verified=True, complete=True, token=token,
                                  remaining=0, moving=False, rechecking=False, pending_write=False, **detail))
     ledger.upgrade("job", token, "reader", 44, keys, "read", detail=dict(detail, action="start"))

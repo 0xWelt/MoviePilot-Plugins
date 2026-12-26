@@ -137,11 +137,12 @@ def test_unknown_and_token_ownership(registry, mode):
         registry.reconcile("one", dict(info, keys=aliases("b"*40)))
     with pytest.raises(Blocked):
         registry.reserve("two", "actor", 8, key, "read", read_only=True)
-    registry.reconcile("one", dict(info, complete=False))
-    assert registry.inspect()[0]["state"] == "checking"
+    with pytest.raises(Blocked):
+        registry.reconcile("one", dict(info, complete=False))
+    assert registry.inspect()[0]["state"] == "unknown"
     with pytest.raises((Blocked, KeyError)):
         registry.reconcile("one", info)
-    assert registry.inspect()[0]["state"] == "checking"
+    assert registry.inspect()[0]["state"] == "unknown"
     with pytest.raises(Blocked):
         registry.reserve("other", "other", 8, key, "delete")
     release = dict(info, absent=True, bothVerified=True, resolved=True, settled=True)
@@ -191,6 +192,7 @@ def complete_case(registry, tmp_path):
     detail = dict(instance="node-1", hash=HASH, size=4, selection=[[str(path), 4]])
     token = registry.reserve("main", "owner", 8, keys, "write", detail=detail)
     registry.transition("main", token, "reserved", "sending", owner="owner", revision=8)
+    registry.transition("main", token, "sending", "checking", owner="owner", revision=8)
     evidence = dict(owner="owner", token=token, revision=8, keys=keys, complete=True,
                     verified=True, instance="node-1", hash=HASH, selection=detail["selection"],
                     remaining=0, moving=False, rechecking=False, pending_write=False)
