@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import time
+import threading
 import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
@@ -129,37 +130,100 @@ def validate(data, now):
     require(a["dataVolumeId"] == b["dataVolumeId"] and a["containerRoot"] == b["containerRoot"])
 
 
+DEPLOYMENTS = Path("/run/mp-dual-qb/deployments.json")
+
+
+def _mounts(binding, role):
+    proof = binding["backends"][role["backendProofRef"]]
+    base = canonical(role["containerRoot"])
+    mounts = {}
+    require(isinstance(proof["mountEvidence"], list))
+    for item in proof["mountEvidence"]:
+        root = canonical(item["root"])
+        require(root.is_relative_to(base) and root not in mounts and type(item["readOnly"]) is bool)
+        mounts[root] = item["readOnly"]
+    require(base in mounts)
+    return mounts
+
+
+def static_read(binding, role, paths):
+    """仅允许经部署方独立核实的目标进程只读挂载，目录授权按最深范围判断。"""
+    require(role == binding["roles"]["dedicated"])
+    scope(binding, role, paths, "read")
+    mounts = _mounts(binding, role)
+    ranges = {canonical(item["root"]): item["ops"] for item in binding["scopes"]
+              if item["backendProofRef"] == role["backendProofRef"]}
+    for path in paths:
+        path = canonical(str(path))
+        for table, required in ((mounts, True), (ranges, ["read"])):
+            nearest = next((p for p in (path, *path.parents) if p in table), None)
+            require(nearest and table[nearest] == required)
+            require(all(v == required for p, v in table.items() if p.is_relative_to(path)))
+
+
+def deployments(binding):
+    require(DEPLOYMENTS.parent.resolve(strict=True) == DEPLOYMENTS.parent)
+    actual, _ = read_document(DEPLOYMENTS)
+    expected = {ref: text(proof["deploymentRef"]) for ref, proof in binding["backends"].items()}
+    require(len(expected) == len(set(expected.values())) == 2 and actual == expected)
+    for role in binding["roles"].values():
+        _mounts(binding, role)
+
+
 def load_binding(root, expected=None):
     data, digest = read_document(root / "binding.json")
     watermark, _ = read_document(root / "watermark.json")
     require(set(watermark) == {"revision", "bindingSha256"})
     require(positive(watermark["revision"]) == data["revision"] and watermark["bindingSha256"] == digest)
     validate(data, time.time())
+    deployments(data)
     require(expected is None or data["revision"] == positive(expected), "绑定版本已变化")
     return data, digest
 
 
+# 两份独立打包的消费者共享当前同步线程上的同一文件锁，不跨进程或异步入队传递。
+_AUTHORITY = "_mp_download_authority_v1"
+
+
 @contextmanager
-def authority(root, expected=None, seen=None):
-    """短时共享锁贯穿最终复核与同步提交。锁竞争立即跳过，锁文件不能被替换。"""
+def authority(root, expected=None, seen=None, *, held=False):
+    """提交消费要求调用方仍持有同根锁，嵌套校验不重复 flock。"""
     try:
         import fcntl
         require(root.resolve(strict=True) == root)
+        thread = threading.current_thread()
+        active = getattr(thread, _AUTHORITY, None)
         path = root / "binding.lock"
+        if active is not None:
+            pid, base, current = active
+            require(pid == os.getpid() and base == root)
+            data, digest_value = current()
+            require(expected is None or data["revision"] == positive(expected))
+            require(seen is None or seen == (data["revision"], digest_value))
+            yield data, current
+            current()
+            return
+        require(not held, "提交缺少调用方持有的锁")
         with _open(path) as lock:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            data, digest_value = load_binding(root, expected)
+            require(seen is None or seen == (data["revision"], digest_value))
+
             def current():
+                require(threading.current_thread() is thread and os.getpid() == pid and not lock.closed)
                 require(os.path.samestat(os.fstat(lock.fileno()), path.lstat()))
-                return load_binding(root, expected)
-            data, digest = current()
-            if seen is not None:
-                require(seen == (data["revision"], digest), "绑定版本或摘要不一致")
+                latest, checksum = load_binding(root, expected)
+                require(checksum == digest_value, "绑定版本已变化")
+                return latest, checksum
 
-            def recheck():
-                require(current()[1] == digest, "绑定版本已变化")
-
-            yield data, recheck
-            recheck()
+            pid = os.getpid()
+            current()
+            setattr(thread, _AUTHORITY, (pid, root, current))
+            try:
+                yield data, current
+                current()
+            finally:
+                delattr(thread, _AUTHORITY)
     except Blocked:
         raise
     except Exception:
@@ -288,6 +352,12 @@ def scope(binding, role, paths, operation, *, recursive=True):
         require(path.is_relative_to(canonical(role["containerRoot"])))
         match = next((p for p in (path, *path.parents) if p in ranges), None)
         require(match and operation in ranges[match], "缺少操作范围证明")
+        if operation != "read":
+            mounts = _mounts(binding, role)
+            nearest = next((p for p in (path, *path.parents) if p in mounts), None)
+            require(nearest and mounts[nearest] is False)
+            if recursive:
+                require(not any(v and p.is_relative_to(path) for p, v in mounts.items()))
         if recursive:
             require(all(operation in ops for root, ops in ranges.items() if root.is_relative_to(path)),
                     "操作包含受保护子目录")

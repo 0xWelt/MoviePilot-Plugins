@@ -1,5 +1,6 @@
 """双端严格准入。由任务显式选择，原单端路径不读取本模块的运行文件。"""
 import os
+import inspect
 import re
 import shutil
 import time
@@ -82,9 +83,10 @@ def inventory(services):
     snapshots = {}
     for key, service in services.items():
         rows = service.instance.qbc.torrents_info()
-        require(isinstance(rows, list))
+        require(isinstance(rows, Sequence) and not isinstance(rows, (str, bytes, bytearray, memoryview)))
         snapshot = {}
         for item in rows:
+            require(isinstance(item, Mapping))
             live_keys(item)
             require(item["hash"] not in snapshot and isinstance(item["tags"], str))
             require(text(item["state"]) not in {"error", "unknown", "missingFiles", "metaDL", "forcedMetaDL"})
@@ -130,6 +132,12 @@ class Router:
             version = self.ledger.observe(binding, digest, readonly=readonly)
             current = clients(binding, self.rows(), self.services())
             role = route(binding, task, "write" if writing else "read")
+            if writing:
+                client = current[task.instance_key].instance
+                require(callable(getattr(client, "supports_guard_claim", None))
+                        and client.supports_guard_claim() is True
+                        and inspect.signature(client.add_torrent).parameters["guard_claim"].kind
+                        == inspect.Parameter.KEYWORD_ONLY, "宿主未接入共享提交保护")
             live = inventory(current)
             check()
             yield binding, version, role, current, live, check
@@ -203,7 +211,7 @@ class Router:
         torrent.size = size
         op = uuid.uuid4().hex
         owner = f"brushflow:{task.id}"
-        detail = dict(instance=task.instance_key, hash=key, size=size, site=task.site_id, selection=selection)
+        detail = dict(action="add", instance=task.instance_key, hash=key, size=size, site=task.site_id, selection=selection)
         token = self.ledger.reserve(op, owner, version[0], keys | {SLOT}, "write", detail=detail)
         sending = False
         reservation = None
@@ -221,8 +229,9 @@ class Router:
                 reservation.update(strict_owned=True, instance_key=task.instance_key, torrent_hash=key,
                                    binding_revision=version[0], op_id=op, owner_tag="bf-op-" + op,
                                    bound_path=task.save_path, site_torrent_id=site_key(task.site_id, torrent.page_url)[2])
-                app._save_current_task_data("receipt." + op, token)
-                require(app._current_task_data("receipt." + op) == token)
+                receipt = self.ledger.receipt(token)
+                app._save_current_task_data("receipt." + op, receipt)
+                require(app._current_task_data("receipt." + op) == receipt)
                 records[key] = reservation
                 app._save_current_task_data("torrents", records)
                 require(app._current_task_data("torrents") == records)
@@ -240,13 +249,15 @@ class Router:
                 require(shutil.disk_usage(task.save_path).free >= size + outstanding)
                 require(app._evaluate_site_ratio_control(task)[0] and not app._strict_candidate(task, torrent))
                 check()
+                require(qb.supports_guard_claim() is True)
                 self.ledger.transition(op, token, "reserved", "sending", owner=owner, revision=version[0])
                 sending = True
                 check()
                 result = qb.add_torrent(content=content, download_dir=task.save_path,
                                         tag=[reservation["owner_tag"]], upload_limit=limit,
                                         download_limit=int(task.dl_speed * 1024) if task.dl_speed else None,
-                                        content_layout="Original")
+                                        content_layout="Original",
+                                        guard_claim=dict(op_id=op, owner=owner, revision=version[0], token=token))
                 check()
                 require(isinstance(result, tuple) and result[0] is True and
                         (not result[1] or result[1] == [key]))
@@ -303,7 +314,7 @@ class Router:
         ref = own[0]
         require(ref["op"] == row["op_id"] and ref["owner"] == f"brushflow:{task.id}"
                 and ref["revision"] == row["binding_revision"]
-                and ref["detail"] == dict(instance=instance, hash=key, size=row["size"], site=row["site"],
+                and ref["detail"] == dict(action="add", instance=instance, hash=key, size=row["size"], site=row["site"],
                     selection=sorted([str(p), f["size"]] for p, f in zip(paths, files))))
         for kind in ("path", "hash"):
             require({k for k in keys if k[0] == kind} == {k for k in ref["keys"] if k[0] == kind})
