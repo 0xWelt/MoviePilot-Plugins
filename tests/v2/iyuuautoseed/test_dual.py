@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.plugins.iyuuautoseed import IYUUAutoSeed, binding as b
+from app.plugins.iyuuautoseed.claims import Claim, absent, audit, inventory
 from app.plugins.iyuuautoseed.dual import Dual
 from app.plugins.iyuuautoseed.resources import Ledger, aliases
 from app.plugins.iyuuautoseed.shared_files import checked_files, layout, package, reuse
@@ -39,6 +40,7 @@ def sample(root):
         data["scopes"].append(dict(backendProofRef=role["backendProofRef"], root=root,
                                    mode="coordinated", ops=["read", "write"]))
         client = Mock(host=host, port=8888)
+        client.torrents_info.return_value = []
         client.transfer_upload_limit.return_value = cap
         client.app_preferences.return_value = dict(auto_tmm_enabled=False, temp_path_enabled=False,
                                                    torrent_content_layout="Original", limit_utp_rate=True)
@@ -243,3 +245,66 @@ def test_no_automatic_migration(pair):
     with pytest.raises(b.Blocked):
         plan(dual)
     assert dual.ledger.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("state", ["stoppedDL", "stoppedUP", "pausedDL", "checkingResumeData", "error",
+                                   "downloading", "moving", "missingFiles", "metaDL", "forcedUP", "unknown"])
+@pytest.mark.parametrize("node", [0, 1])
+def test_all_states_and_aliases(pair, node, state):
+    dual, _, _, services = pair
+    services[node].instance.qbc.torrents_info.return_value = [
+        dict(hash="f"*40, infohash_v1="f"*40, infohash_v2="b"*64, state=state)]
+    live = inventory(plan(dual))
+    for key in ("f"*40, "b"*40, "b"*64):
+        with pytest.raises(b.Blocked):
+            absent(dual.ledger, live, key)
+
+
+def test_no_partial_inventory(pair):
+    dual, _, _, services = pair
+    services[1].instance.qbc.torrents_info.return_value = None
+    with pytest.raises(b.Blocked):
+        plan(dual)
+
+
+def test_ambiguous_receipt_survives_restart(shared):
+    dual, data, services, base, view = shared
+    desired, actual = "a"*40, "b"*40
+    target = layout(data, "node-1", view, (("file", 4),), target=True)
+    claim = Claim.reserve(dual, "node-1", 2, desired, actual, target)
+    assert claim.token not in repr(claim) and claim.token.encode() not in dual.ledger.path.read_bytes()
+    claim.transition("reserved", "sending")
+    claim.transition("sending", "unknown")
+    reopened = Ledger(dual.ledger.path)
+    for digest in (desired, actual):
+        with pytest.raises(b.Blocked):
+            absent(reopened, {}, digest)
+    assert audit(reopened, {("node-0", actual): dict(tags=claim.marker, state="stoppedUP")}) == {
+        claim.op: ("unknown", None)}
+    assert audit(reopened, {("node-1", actual): dict(tags=claim.marker, state="stoppedUP")}) == {
+        claim.op: ("unknown", "stoppedUP")}
+    assert reopened.inspect()[0]["state"] == "unknown"
+
+
+def test_same_alias_race_and_unsent_release(shared):
+    dual, data, _, _, view = shared
+    target = layout(data, "node-1", view, (("file", 4),), target=True)
+    first, second = [Claim.reserve(dual, "node-1", 2, "f"*40, digest, target) for digest in ("a"*40, "b"*40)]
+    with pytest.raises(b.Blocked):
+        absent(dual.ledger, {}, "f"*40, skip=[first.op])
+    second.cancel_unsent()
+    absent(dual.ledger, {}, "f"*40, skip=[first.op])
+    assert len(dual.ledger.inspect()) == 1
+
+
+def test_source_independent_site_budget(tmp_path):
+    app = object.__new__(IYUUAutoSeed)
+    app._request_rules = {"2": (0, 1, 1)}
+    app.get_data_path = lambda: tmp_path
+    status = app._IYUUAutoSeed__site_budget_status
+    key, limits, reason = status({"id": 2}, "a.invalid")
+    assert not reason
+    app._site_budget.check(key, limits, reserve=True)
+    assert status({"id": 2}, "b.invalid")[2]
+    app._site_budget = None
+    assert "24 小时" in status({"id": 2}, "a.invalid")[2]
