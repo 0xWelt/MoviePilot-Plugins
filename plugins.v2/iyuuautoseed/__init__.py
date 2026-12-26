@@ -75,7 +75,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.48"
+    plugin_version = "2.49"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -99,6 +99,7 @@ class IYUUAutoSeed(_PluginBase):
     _onlyonce = False
     _token = None
     _dual_mode = False
+    _generation = None
     _downloaders = []
     # 辅种下载器
     _auto_downloader = None
@@ -238,6 +239,7 @@ class IYUUAutoSeed(_PluginBase):
     skipped = 0
 
     def init_plugin(self, config: dict = None):
+        self._generation = object()
         self._error_caches = {}
         self._success_caches = {}
         self._permanent_error_caches = {}
@@ -604,7 +606,7 @@ class IYUUAutoSeed(_PluginBase):
                                 'props': {'cols': 12},
                                 'content': [{
                                     'component': 'VSwitch',
-                                    'props': {'model': 'dual_mode', 'label': '双端绑定（仅核验）',
+                                    'props': {'model': 'dual_mode', 'label': '双端绑定（仅停态整包校验后开始）',
                                               'hint': '需指定目标站点并关闭主辅分离。来源由绑定确定，无默认回退。',
                                               'persistent-hint': True}
                                 }]
@@ -1726,21 +1728,24 @@ class IYUUAutoSeed(_PluginBase):
         """
         if not self.iyuu_helper or self._request_rules is None:
             return
+        dual = None
+        generation = self._generation
         if self._dual_mode is not False:
             try:
-                self.__dual_plan()
-                logger.info("双端绑定核验完成，本版本不执行双端辅种")
+                dual, services = self.__dual_plan()
+                self.iyuu_helper.set_report_sids([int(sid) for sid in dual.routes])
+                if dual.previous:
+                    logger.info(f"双端历史引用已核对 {len(dual.previous)} 条，不自动恢复旧任务")
             except Exception:
                 logger.warning("双端绑定或目标站点核验失败，已暂停本轮")
-            return
-        services = self.service_infos
-        if not services:
-            return
+                return
+        else:
+            services = self.service_infos
+            if not services:
+                return
+            self.iyuu_helper.reset_sites()
+            self.iyuu_helper.set_report_sids(self.__report_sids())
         logger.info("开始辅种任务 ...")
-        # 站点清单每次任务重拉，IYUU 更新站点地址后无需重载插件
-        self.iyuu_helper.reset_sites()
-        # 只上报本机已配置的站点，未维护的站点即便上报也取不到种
-        self.iyuu_helper.set_report_sids(self.__report_sids())
         # 端点失败与 rsskey 缓存只在单次任务内有效，避免一次失败固化为长期失败
         self._api_bases = {key: value for key, value in self._api_bases.items() if isinstance(value, str)}
         self._rss_keys = {}
@@ -1788,7 +1793,7 @@ class IYUUAutoSeed(_PluginBase):
         self.dead = 0
         self.skipped = 0
         # 扫描下载器辅种
-        for service in services.values():
+        for instance_key, service in services.items():
             if self._iyuu_aborted:
                 logger.warning("IYUU 接口异常，剩余下载器本轮跳过 ...")
                 break
@@ -1876,7 +1881,10 @@ class IYUUAutoSeed(_PluginBase):
                     # 切片操作
                     chunk = hash_strs[i:i + chunk_size]
                     # 处理分组
-                    batch = self.__seed_torrents(hash_strs=chunk,
+                    if generation is not self._generation or (dual is None) != (self._dual_mode is False):
+                        return
+                    managed = {"managed": (dual, instance_key, generation)} if dual else {}
+                    batch = self.__seed_torrents(hash_strs=chunk, **managed,
                                                  service=service,
                                                  completed_hashes_downloader=completed_hashes_downloader,
                                                  batch_index=i // chunk_size + 1,
@@ -2112,6 +2120,8 @@ class IYUUAutoSeed(_PluginBase):
             visible_by_dir = {}
             missing = {}
             for torrent in torrents:
+                if any(tag.strip().startswith("iyuu-") for tag in str(torrent.get("tags", "")).split(",")):
+                    continue
                 if not seed_labels.issubset(self.__get_label(torrent=torrent, dl_type=service.type)):
                     continue
                 path = torrent.get("content_path")
@@ -2171,7 +2181,7 @@ class IYUUAutoSeed(_PluginBase):
 
     def __seed_torrents(self, hash_strs: list, service: ServiceInfo,
                         completed_hashes_downloader: set[str],
-                        batch_index: int = 0, batch_total: int = 0) -> dict:
+                        batch_index: int = 0, batch_total: int = 0, *, managed=None) -> dict:
         """
         执行一批种子的辅种，排除当前下载器全部已完成种子。
 
@@ -2228,7 +2238,8 @@ class IYUUAutoSeed(_PluginBase):
             logger.debug(f"IYUU 返回可辅种数：{len(seed_list)}")
             self.__log_fallback_candidate_stats(seed_list)
         # 取种前先确认站点连通性，不可达的整站本轮跳过
-        self.__precheck_sites(seed_list)
+        if not managed:
+            self.__precheck_sites(seed_list)
         # 批内候选处理单独计时，预检与接口查询的耗时由各自的日志体现
         started = time.time()
         # 遍历
@@ -2249,6 +2260,10 @@ class IYUUAutoSeed(_PluginBase):
                 if not isinstance(seed, dict):
                     continue
                 if not seed.get("sid") or not seed.get("info_hash"):
+                    continue
+                if managed:
+                    if current_hash in save_paths and not self.__cache_hit(self._error_caches, seed["info_hash"]):
+                        self.__managed_seed(managed, current_hash, seed, service)
                     continue
                 if seed.get("info_hash") in completed_hashes_downloader:
                     logger.debug(f"{seed.get('info_hash')} 已在下载器中，跳过 ...")
@@ -2292,6 +2307,32 @@ class IYUUAutoSeed(_PluginBase):
             logger.info(f"批次 {batch_index}/{batch_total} 处理耗时 {elapsed:.1f} 秒")
         logger.debug(f"下载器 {service.name} 辅种本批次完成")
         return {"returned": len(seed_list), "empty": 0 if seed_list else 1}
+
+    def __managed_seed(self, managed, current_hash, seed, service):
+        from .verified import Submission
+        dual, origin, generation = managed
+        route = dual.routes.get(str(seed["sid"]))
+        if not route or self.__retry_blocked(seed["info_hash"]):
+            return
+
+        def active():
+            return (self._generation is generation and self._dual_mode is True and not self._event.is_set()
+                    and not self._auto_downloader and route[1]["id"] in self._sites)
+
+        def history(marker, value):
+            key = "dual.v1." + marker
+            self.save_data(key=key, value=value)
+            if self.get_data(key=key) != value:
+                raise ValueError("操作记录未确认")
+
+        try:
+            submission = Submission(dual, origin, current_hash, seed, active, history=history,
+                                    manual=bool(self._skipverify and not self._auto_start))
+            submission.preflight()
+            self.__download_torrent(seed, service, "", "", submission=submission)
+        except Exception:
+            # 不向日志传递站点响应、路径或同步提交凭证。
+            self.__skip("双端证据不足或操作待核对")
 
     def __save_history(self, current_hash: str, downloader: str, success_torrents: []):
         """
@@ -2491,7 +2532,7 @@ class IYUUAutoSeed(_PluginBase):
             logger.info(f"{label} {reason}，跳过取种")
 
     def __download_torrent(self, seed: dict, service: ServiceInfo, save_path: str, save_category: str,
-                           source_files: Optional[Dict[str, int]] = None):
+                           source_files: Optional[Dict[str, int]] = None, *, submission=None):
         """
         下载种子
         torrent: {
@@ -2519,16 +2560,22 @@ class IYUUAutoSeed(_PluginBase):
         site_domain = StringUtils.get_url_domain(site_url)
         # 站点信息
         sites_helper = SitesHelper()
-        site_info = sites_helper.get_indexer(site_domain)
-        if not site_info or not site_info.get('url'):
-            # 域名对不上时按 IYUU 站点信息兜底，站点改名换域名后无需改代码
-            site_info = self.__get_site_by_iyuu(seed.get("sid"), sites_helper)
-            if site_info and site_info.get('url'):
-                # domain 键实为站点地址，按主分支同口径归一后再作键使用
-                site_domain = StringUtils.get_url_domain(site_info.get('domain') or site_info.get('url'))
-                logger.debug(f"辅种站点按 IYUU 站点信息匹配：{site_domain}")
-            else:
-                site_info = None
+        if submission:
+            from .dual import _host
+            site_info = submission.site
+            if _host(site_url) != _host(site_info["domain"]) or not submission.active():
+                return False
+        else:
+            site_info = sites_helper.get_indexer(site_domain)
+            if not site_info or not site_info.get('url'):
+                # 域名对不上时按 IYUU 站点信息兜底，站点改名换域名后无需改代码
+                site_info = self.__get_site_by_iyuu(seed.get("sid"), sites_helper)
+                if site_info and site_info.get('url'):
+                    # domain 键实为站点地址，按主分支同口径归一后再作键使用
+                    site_domain = StringUtils.get_url_domain(site_info.get('domain') or site_info.get('url'))
+                    logger.debug(f"辅种站点按 IYUU 站点信息匹配：{site_domain}")
+                else:
+                    site_info = None
         if not site_info or not site_info.get('url'):
             logger.debug(f"没有维护种子对应的站点：{site_url}")
             return False
@@ -2552,7 +2599,7 @@ class IYUUAutoSeed(_PluginBase):
             logger.warning(f"{site_info.get('name')} 缺少目标 info_hash，跳过取种")
             return False
         downloader_obj = service.instance
-        torrent_info = self.__lookup_torrents(service, target_hash)
+        torrent_info = [] if submission else self.__lookup_torrents(service, target_hash)
         if torrent_info is None:
             return False
         if torrent_info:
@@ -2576,6 +2623,9 @@ class IYUUAutoSeed(_PluginBase):
                 logger.info(f"{site_info.get('name')} 再次触发站点流控（本轮第 {times} 次），本轮跳过该站剩余候选")
             return False
         key, limits, cache_only_reason = self.__site_budget_status(site_info, site_domain)
+        if submission and cache_only_reason:
+            self.__skip_limit(site_info, cache_only_reason)
+            return False
         if not limits and (cache_only_reason or self.__touch_site_round_limit(site_domain)):
             self.__skip_limit(site_info, cache_only_reason or "单站本轮限额")
             return False
@@ -2682,6 +2732,8 @@ class IYUUAutoSeed(_PluginBase):
         if cache_only_reason and not content and not fallback:
             self.__skip_limit(site_info, cache_only_reason)
             return False
+        if submission and not content and fallback:
+            content = fallback
         if not content and fallback:
             # 目标 hash 查不到，但同内容种子可能已按站点 hash 加过；再查一次避免每轮重复提交
             existing = self.__lookup_torrents(service, fallback_hash)
@@ -2700,7 +2752,7 @@ class IYUUAutoSeed(_PluginBase):
             content = fallback
         # 宿主报内容错误时自行复核一次：内容其实是种子就原样交给下载器，判删交给统一失败处置
         # 限频模式不再绕过宿主直接重取或探测同一链接，保留原始取种诊断。
-        if not limits and not content and not magnet_only and error_msg and self._content_error_marker in error_msg:
+        if not submission and not limits and not content and not magnet_only and error_msg and self._content_error_marker in error_msg:
             probe_url = candidate_urls[-1] if candidate_urls else ""
             raw = self.__refetch_torrent(probe_url, site_info, use_cookie)
             if raw and not self.__looks_like_error_page(raw):
@@ -2712,7 +2764,7 @@ class IYUUAutoSeed(_PluginBase):
             status = self.__torrent_status_code(reason)
             # 探测只补充可读文案，原始失败原因保留状态码供分类使用
             detail = reason
-            if not limits and not magnet_only and self.__probe_worthwhile(reason):
+            if not submission and not limits and not magnet_only and self.__probe_worthwhile(reason):
                 detail = self.__probe_failure_reason(candidate_urls[-1], site_info, use_cookie, reason)
             text = f"{reason} {detail}" if detail != reason else reason
             # 先取站点连接测试结果：连不上则整站不判，可访问才按取种结果判删除种
@@ -2721,6 +2773,16 @@ class IYUUAutoSeed(_PluginBase):
                                          site_domain, dead=magnet_only, detail=text,
                                          context=self.__failure_context(
                                              seed, candidate_urls[-1] if candidate_urls else ""))
+            return False
+        if submission:
+            submission.run(content)
+            self._permanent_error_caches.pop(target_hash, None)
+            self._error_caches.pop(target_hash, None)
+            self.success += 1
+            self.__clear_site_failure(site_domain)
+            self._site_ok.add(site_domain)
+            return True
+        if self._dual_mode is not False:
             return False
         # 核对最终提交的种子（包括站点重打包的候选）。允许单集复用整季的子集，
         # 但每个文件都必须能按完整相对路径和字节数匹配；内容仍交给 qB 校验。
@@ -2796,6 +2858,11 @@ class IYUUAutoSeed(_PluginBase):
         把此前已添加但未纳入校验轮询的辅种任务补回校验队列。
         必须匹配全部配置的辅种标签，避免仅凭“已整理”等通用标签认领普通任务。
         """
+        if self._dual_mode is not False:
+            return
+        if service.type == "qbittorrent" and any(
+                tag.strip().startswith("iyuu-") for tag in str(torrent.get("tags", "")).split(",")):
+            return
         # 与新增任务保持一致，qB 跳过校验且要求手动开始时不补登。
         if service.type == "qbittorrent" and self._skipverify and not self._auto_start:
             return
@@ -3722,6 +3789,7 @@ class IYUUAutoSeed(_PluginBase):
         """
         退出插件
         """
+        self._generation = object()
         try:
             if self._scheduler:
                 self._scheduler.remove_all_jobs()

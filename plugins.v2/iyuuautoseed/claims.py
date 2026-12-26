@@ -72,7 +72,7 @@ class Claim:
     def reserve(cls, dual, instance, site, expected, digest, target, *, parent=None, pieces=None):
         op = uuid4().hex
         rev = dual.version[0]
-        owner = parent.owner if parent else PREFIX + op
+        owner = parent.owner if parent else PREFIX + uuid4().hex
         keys = set(target.keys) | aliases(digest) | expected_keys(expected)
         detail = dict(instance=instance, site=site, hash=digest, action="recheck" if parent else "add",
                       selection=target.selection, size=sum(n for _, n in target.files))
