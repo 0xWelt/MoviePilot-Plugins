@@ -151,7 +151,11 @@ class IyuuHelper(object):
         """
         if not sid:
             return None
-        self._sites = self.__get_sites()
+        if self._strict_sites:
+            # 已选路后不得隐式刷新或借过期目录换端。
+            self.current_catalog()
+        else:
+            self._sites = self.__get_sites()
         return self._sites.get(sid) or self._sites.get(str(sid)) or None
 
     def get_torrent_url(self, sid: str) -> Tuple[Optional[str], Optional[str]]:
@@ -183,15 +187,19 @@ class IyuuHelper(object):
         """本轮是否已回退全量上报，供上层补充候选归属统计"""
         return self._fallback_attempted
 
+    def current_catalog(self):
+        """提交前只核本轮已取得的目录，重读身份不得触发额外的网络请求。"""
+        if self._sites_error or self._sites_stale or not self._sites:
+            raise ValueError("站点清单不可用")
+        return self._sites
+
     def strict_catalog(self):
         """双端要求本轮新清单，禁止失败后粘住旧身份或改为全量。"""
         self._strict_sites = True
         self._report_full_only = False
         self.reset_sites()
-        sites = self.get_all_sites()
-        if self._sites_error or self._sites_stale or not sites:
-            raise ValueError("站点清单不可用")
-        return sites
+        self.get_all_sites()
+        return self.current_catalog()
 
     def set_report_sids(self, sids: list):
         """

@@ -28,6 +28,7 @@ from app.helper.torrent import TorrentHelper
 from app.log import logger
 from app.plugins import _PluginBase
 from app.plugins.iyuuautoseed.iyuu_helper import IyuuHelper
+from app.plugins.iyuuautoseed.site_identity import origin, registered, require, target
 from app.plugins.iyuuautoseed.site_limit import LimitedTorrentHelper, SiteBudget, SiteLimitReached, parse_limits
 from app.schemas import NotificationType, ServiceInfo
 from app.schemas.types import EventType
@@ -40,6 +41,17 @@ except ImportError:  # 旧宿主无统一解析函数
     def _resolve_site_user_agent(site_ua, configured_ua, default_ua):
         ua = site_ua.strip() if isinstance(site_ua, str) else ""
         return ua or (configured_ua or "").strip() or default_ua
+
+
+def _site_request(site, send, url, **kwargs):
+    """受管换票及详情请求共用原预算，禁止自动跟随未核验的跳转。"""
+    if "_iyuu_request" in site:
+        authorize, budget, key, limits = site["_iyuu_request"]
+        authorize(url)
+        if limits:
+            budget.check(key, limits, reserve=True)
+        kwargs["allow_redirects"] = False
+    return send(url, **kwargs)
 
 
 class _EnclosureRateLimited(Exception):
@@ -75,7 +87,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.52"
+    plugin_version = "2.53"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -296,7 +308,7 @@ class IYUUAutoSeed(_PluginBase):
             # 过滤掉已删除的站点
             all_sites = [site.id for site in SiteOper().list_order_by_pri()] + [site.get("id") for site in
                                                                                 self.__custom_sites()]
-            if self._dual_mode is False:
+            if self._dual_mode is False and self._smart_fetch is False:
                 self._sites = [site_id for site_id in all_sites if site_id in self._sites]
             self._config_loaded = True
             self.__update_config()
@@ -939,23 +951,27 @@ class IYUUAutoSeed(_PluginBase):
         if self._smart_fetch is not True:
             return []
         result = []
-        for site in SitesHelper().get_indexers() or []:
+        indexers = SitesHelper().get_indexers() or []
+        for site in indexers:
             if self._sites and site.get("id") not in self._sites:
                 continue
-            decision = self.__fetch_plan(site)
+            decision = self.__fetch_plan(site, indexers)
             result.append({"component": "VAlert",
                            "props": {"type": "warning" if decision.blocked else "info", "variant": "tonal"},
                            "text": f"{site.get('name') or '站点'} ({site.get('id')}) · {decision.describe()}"})
         return result
 
-    def __fetch_plan(self, site):
+    def __fetch_plan(self, site, indexers=None):
         from .fetch_rules import FetchPlan, plan
         if self._request_rules is None or self._smart_fetch is not True:
             return FetchPlan(None, "限频配置无效或已变化", blocked=True)
         key = str(site.get("id"))
         manual = self._request_rules.get(key, self._request_rules.get("*"))
         try:
-            return plan(settings.CONFIG_PATH, site, manual, SiteOper().list_order_by_pri(), self.__custom_sites())
+            hosts, custom = SiteOper().list_order_by_pri(), self.__custom_sites()
+            if indexers is not None:
+                registered(site["id"], indexers, hosts, custom)
+            return plan(settings.CONFIG_PATH, site, manual, hosts, custom)
         except Exception:
             return FetchPlan(manual, "无法读取站点身份", blocked=True)
 
@@ -1598,6 +1614,9 @@ class IYUUAutoSeed(_PluginBase):
         :param site: 站点配置，含 cookie、ua、proxy
         :param domain: 站点域名，作为本轮缓存键
         """
+        if self._smart_fetch is True or self._dual_mode is True:
+            # 站点自检不提供逐跳地址回调，受管模式不另发探测。
+            return None
         cache = self.__dict__.setdefault("_site_healthy", {})
         if domain in cache:
             return cache[domain]
@@ -1744,6 +1763,7 @@ class IYUUAutoSeed(_PluginBase):
             self._site_budget = None
             self.__run_auto_seed()
         finally:
+            self._smart_routes = {}
             self._round_lock.release()
 
     def __dual_plan(self):
@@ -1756,7 +1776,8 @@ class IYUUAutoSeed(_PluginBase):
                     lambda: DownloaderHelper().iterate_module_instances())
         with dual.snapshot():
             pass
-        return dual, dual.plan(self._sites, SitesHelper().get_indexers(), self.iyuu_helper.strict_catalog())
+        return dual, dual.plan(self._sites, SitesHelper().get_indexers(), self.iyuu_helper.strict_catalog(),
+                               SiteOper().list_order_by_pri(), self.__custom_sites())
 
     def __run_auto_seed(self):
         """
@@ -1777,8 +1798,16 @@ class IYUUAutoSeed(_PluginBase):
             services = self.service_infos
             if not services:
                 return
-            self.iyuu_helper.reset_sites()
-            self.iyuu_helper.set_report_sids(self.__report_sids())
+            if self._smart_fetch is True:
+                try:
+                    self._smart_routes = self.__smart_targets()
+                    self.iyuu_helper.set_report_sids([int(sid) for sid in self._smart_routes])
+                except Exception:
+                    logger.warning("站点清单或智能取种身份无法核实，暂停本轮")
+                    return
+            else:
+                self.iyuu_helper.reset_sites()
+                self.iyuu_helper.set_report_sids(self.__report_sids())
         logger.info("开始辅种任务 ...")
         # 端点失败与 rsskey 缓存只在单次任务内有效，避免一次失败固化为长期失败
         self._api_bases = {key: value for key, value in self._api_bases.items() if isinstance(value, str)}
@@ -2272,7 +2301,7 @@ class IYUUAutoSeed(_PluginBase):
             logger.debug(f"IYUU 返回可辅种数：{len(seed_list)}")
             self.__log_fallback_candidate_stats(seed_list)
         # 取种前先确认站点连通性，不可达的整站本轮跳过
-        if not managed:
+        if not managed and self._smart_fetch is False:
             self.__precheck_sites(seed_list)
         # 批内候选处理单独计时，预检与接口查询的耗时由各自的日志体现
         started = time.time()
@@ -2539,6 +2568,50 @@ class IYUUAutoSeed(_PluginBase):
         except Exception as err:
             logger.debug(f"{name} 移除临时标签失败：{err}")
 
+    def __smart_targets(self):
+        """单端智能模式仅上报本轮能唯一定位的站点，不按名称猜测。"""
+        catalog = self.iyuu_helper.strict_catalog()
+        indexers = SitesHelper().get_indexers()
+        hosts, custom = SiteOper().list_order_by_pri(), self.__custom_sites()
+        routes = {}
+        for key in self._sites or [row.id for row in hosts]:
+            try:
+                sid, site = target(key, indexers, catalog, hosts, custom)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+            require(sid not in routes)
+            routes[sid] = site
+        require(routes)
+        return routes
+
+    def __authorize_fetch(self, site, sid, submission, limits):
+        """冻结本轮目标，临发送前重读登记、索引和本轮目录，不借旧证据换端。"""
+        expected = site["_iyuu_identity"]
+        generation = self._generation
+        smart = self._smart_fetch
+        selected = tuple(self._sites)
+        reference = site["_iyuu_catalog"]
+        require(reference[0] == str(sid))
+
+        def authorize(url):
+            try:
+                require(generation is self._generation and not self._event.is_set())
+                require(self._smart_fetch is smart and tuple(self._sites) == selected)
+                require(not selected or expected.site_id in selected)
+                require(self._dual_mode is (submission is not None))
+                require(submission.active() if submission else smart is True)
+                require(origin(url) == expected.endpoint)
+                current = registered(expected.site_id, SitesHelper().get_indexers(),
+                                     SiteOper().list_order_by_pri(), self.__custom_sites())
+                require(current["_iyuu_identity"] == expected)
+                require(current["domain"] == site["domain"] and current["url"] == site["url"])
+                require(expected.catalog(self.iyuu_helper.current_catalog()) == reference)
+                if self._smart_fetch is True:
+                    require(self.__fetch_plan(current) == limits)
+            except Exception:
+                raise SiteLimitReached("登记、目录、入口或站规已变化") from None
+        return authorize
+
     def __site_budget_status(self, site: dict, domain: str) -> tuple:
         """
         只检查额度，不预扣。返回目标站键、规则及只能使用本地缓存的原因。
@@ -2590,6 +2663,14 @@ class IYUUAutoSeed(_PluginBase):
         self.__dict__.setdefault("_site_ok", set())
         self.__dict__.setdefault("_credential_sites", set())
         # 获取种子站点及下载地址模板
+        guarded = submission is not None or self._smart_fetch is True
+        if self._dual_mode is not (submission is not None):
+            return False
+        if guarded:
+            try:
+                self.iyuu_helper.current_catalog()
+            except ValueError:
+                return False
         site_url, download_page = self.iyuu_helper.get_torrent_url(seed.get("sid"))
         if not site_url or not download_page:
             logger.warning(f"IYUU 未返回该站点的下载模板（sid={seed.get('sid')}），跳过：{seed.get('torrent_id')}")
@@ -2597,15 +2678,14 @@ class IYUUAutoSeed(_PluginBase):
             self.__skip("站点无下载模板")
             return False
         # 查询站点
-        site_domain = StringUtils.get_url_domain(site_url)
-        # 站点信息
         sites_helper = SitesHelper()
-        if submission:
-            from .dual import _host
-            site_info = submission.site
-            if _host(site_url) != _host(site_info["domain"]) or not submission.active():
+        if guarded:
+            site_info = submission.site if submission else self._smart_routes.get(str(seed["sid"]))
+            if not site_info or (submission and not submission.active()) or site_url != site_info["_iyuu_catalog"][1]:
                 return False
+            site_domain = site_info["_iyuu_identity"].domain
         else:
+            site_domain = StringUtils.get_url_domain(site_url)
             site_info = sites_helper.get_indexer(site_domain)
             if not site_info or not site_info.get('url'):
                 # 域名对不上时按 IYUU 站点信息兜底，站点改名换域名后无需改代码
@@ -2663,7 +2743,7 @@ class IYUUAutoSeed(_PluginBase):
                 logger.info(f"{site_info.get('name')} 再次触发站点流控（本轮第 {times} 次），本轮跳过该站剩余候选")
             return False
         key, limits, cache_only_reason = self.__site_budget_status(site_info, site_domain)
-        if submission and cache_only_reason:
+        if guarded and cache_only_reason:
             self.__skip_limit(site_info, cache_only_reason)
             return False
         if self._smart_fetch is True and limits and limits.limits[1] is None:
@@ -2673,10 +2753,23 @@ class IYUUAutoSeed(_PluginBase):
         if not limits and (cache_only_reason or self.__touch_site_round_limit(site_domain)):
             self.__skip_limit(site_info, cache_only_reason or "单站本轮限额")
             return False
+        authorize = None
+        if guarded:
+            try:
+                authorize = self.__authorize_fetch(site_info, seed["sid"], submission, limits)
+            except (ValueError, TypeError, AttributeError, KeyError):
+                self.__skip_limit(site_info, "站点身份或目录已变化")
+                return False
+            site_info = dict(site_info, _iyuu_request=(authorize, self._site_budget, key, limits))
         # 达限时只解析能在本地拼出的链接，不能为查缓存访问站点。
         try:
+            if authorize:
+                authorize(site_info["url"])
             torrent_url, use_cookie = self.__get_download_url(
                 seed=seed, site=site_info, base_url=download_page, local_only=bool(cache_only_reason))
+        except SiteLimitReached as exc:
+            self.__skip_limit(site_info, str(exc))
+            return False
         except _EnclosureRateLimited as exc:
             if exc.until is None:
                 self.__mark_rate_limited(site_domain)
@@ -2725,16 +2818,18 @@ class IYUUAutoSeed(_PluginBase):
                 logger.info(f"{site_info.get('name')} 换下一条候选取种：{index + 1}/{len(candidate_urls)}")
             limit_reason = None
             try:
+                if authorize:
+                    authorize(candidate_url)
                 helper = (LimitedTorrentHelper(self._site_budget, key, limits, cache_only_reason)
-                          if limits else TorrentHelper())
-                if limits and self._smart_fetch is True:
-                    helper.refresh = lambda: self.__fetch_plan(site_info)
+                          if limits or guarded else TorrentHelper())
+                if guarded:
+                    helper.authorize = authorize
                 _, candidate, _, _, msg = helper.download_torrent(
                     url=candidate_url,
                     cookie=site_info.get("cookie") if use_cookie else None,
                     ua=self.__site_ua(site_info),
                     proxy=site_info.get("proxy"),
-                    **({"site_id": site_info.get("id")} if limits else {}))
+                    **({"site_id": site_info.get("id")} if limits or guarded else {}))
                 if limits:
                     _check_enclosure_limit(helper.rate_response)
                     if msg and ("站点限流" in msg or "站点流控" in msg):
@@ -2798,7 +2893,7 @@ class IYUUAutoSeed(_PluginBase):
             content = fallback
         # 宿主报内容错误时自行复核一次：内容其实是种子就原样交给下载器，判删交给统一失败处置
         # 限频模式不再绕过宿主直接重取或探测同一链接，保留原始取种诊断。
-        if not submission and not limits and not content and not magnet_only and error_msg and self._content_error_marker in error_msg:
+        if not guarded and not limits and not content and not magnet_only and error_msg and self._content_error_marker in error_msg:
             probe_url = candidate_urls[-1] if candidate_urls else ""
             raw = self.__refetch_torrent(probe_url, site_info, use_cookie)
             if raw and not self.__looks_like_error_page(raw):
@@ -2810,7 +2905,7 @@ class IYUUAutoSeed(_PluginBase):
             status = self.__torrent_status_code(reason)
             # 探测只补充可读文案，原始失败原因保留状态码供分类使用
             detail = reason
-            if not submission and not limits and not magnet_only and self.__probe_worthwhile(reason):
+            if not guarded and not limits and not magnet_only and self.__probe_worthwhile(reason):
                 detail = self.__probe_failure_reason(candidate_urls[-1], site_info, use_cookie, reason)
             text = f"{reason} {detail}" if detail != reason else reason
             # 先取站点连接测试结果：连不上则整站不判，可访问才按取种结果判删除种
@@ -3129,14 +3224,14 @@ class IYUUAutoSeed(_PluginBase):
                 return None
             for api_base in __dedupe(([known_base] if known_base else [])
                                      + self.__api_base_candidates(site, iyuu_api_base)):
-                res = RequestUtils(
+                res = _site_request(site, RequestUtils(
                     headers={
                         'Content-Type': 'application/json',
                         'Accept': 'application/json',
                         'User-Agent': self.__site_ua(site),
                         'Authorization': f'Bearer {access_token}'
                     }
-                ).post_res(f"{api_base}/{path.lstrip('/').replace('{}', str(tid))}", json={})
+                ).post_res, f"{api_base}/{path.lstrip('/').replace('{}', str(tid))}", json={})
                 _check_enclosure_limit(res)
                 if not res:
                     logger.warn(f"站点获取签名下载链接失败：{tid}（{api_base}）")
@@ -3180,10 +3275,10 @@ class IYUUAutoSeed(_PluginBase):
             for api_base in __dedupe(([known_base] if known_base else [])
                                      + self.__api_base_candidates(site, iyuu_api_base)):
                 # UA 走请求库参数，写进 headers 会被部分站点判为浏览器访问
-                res = RequestUtils(ua=self.__site_ua(site),
+                res = _site_request(site, RequestUtils(ua=self.__site_ua(site),
                                    headers={'Accept': 'application/json, text/plain, */*',
                                             'x-api-key': apikey}
-                                   ).post_res(f"{api_base}/{path.lstrip('/')}", params={'id': tid})
+                                   ).post_res, f"{api_base}/{path.lstrip('/')}", params={'id': tid})
                 _check_enclosure_limit(res)
                 if not res:
                     logger.warn(f"获取种子下载链接失败：{tid}（{api_base}）")
@@ -3272,7 +3367,7 @@ class IYUUAutoSeed(_PluginBase):
                 return None
             download_url = re.sub(r"[&?](?:passkey|uid)=", "", download_url, flags=re.IGNORECASE)
             return urljoin(site.get('url') or "", download_url), True
-        except _EnclosureRateLimited:
+        except (_EnclosureRateLimited, SiteLimitReached):
             raise
         except Exception as e:
             if local_only:
@@ -3313,6 +3408,8 @@ class IYUUAutoSeed(_PluginBase):
         :return: 候选基地址列表，去重由调用方处理
         """
         site_url = (site.get("url") or "").rstrip("/")
+        if "_iyuu_request" in site:
+            return [site_url]
         registered = self.__registered_domain(site.get("domain") or site_url)
         scheme = iyuu_api_base.split("://")[0].lower() if "://" in (iyuu_api_base or "") else "https"
         # 前缀候选跟随 IYUU 声明的协议，注册域名兜底仍用 https
@@ -3582,10 +3679,10 @@ class IYUUAutoSeed(_PluginBase):
         site_url = (site.get("url") or "").rstrip("/")
         if not site_url:
             return None
-        res = RequestUtils(cookies=site.get("cookie"),
+        res = _site_request(site, RequestUtils(cookies=site.get("cookie"),
                            ua=self.__site_ua(site),
                            proxies=settings.PROXY if site.get("proxy") else None
-                           ).get_res(url=f"{site_url}/")
+                           ).get_res, url=f"{site_url}/")
         _check_enclosure_limit(res)
         text = getattr(res, "text", "") or ""
         # 页面上的下载链接形如 torrents/download/123.<rsskey>
@@ -3618,14 +3715,14 @@ class IYUUAutoSeed(_PluginBase):
         keywords = [item for item in dict.fromkeys(keywords) if item and len(item) >= 4]
         info_hash = str(seed.get("info_hash") or "").lower()
         for keyword in keywords:
-            res = RequestUtils(
+            res = _site_request(site, RequestUtils(
                 headers={
                     "x-api-key": apikey,
                     "Accept": "application/json",
                     "Content-Type": "application/json"
                 },
                 ua=self.__site_ua(site)
-            ).post_res(f"{site_url}/api/v1/torrent/search",
+            ).post_res, f"{site_url}/api/v1/torrent/search",
                        json={"keyword": keyword, "page_number": 0, "page_size": 50, "visible": 1})
             _check_enclosure_limit(res)
             if not res:
@@ -3663,6 +3760,8 @@ class IYUUAutoSeed(_PluginBase):
         user_id = str(site.get("uid") or "").strip()
         if user_id.isdigit():
             return user_id
+        if "_iyuu_request" in site:
+            return None
         if not self._site_user_ids:
             self._site_user_ids = {
                 row.domain: row.userid
@@ -3695,11 +3794,11 @@ class IYUUAutoSeed(_PluginBase):
         try:
             page_url = self.__details_page_url(seed=seed, site=site)
             logger.info(f"正在获取种子下载链接：{page_url} ...")
-            res = RequestUtils(
+            res = _site_request(site, RequestUtils(
                 cookies=site.get("cookie"),
                 ua=self.__site_ua(site),
                 proxies=settings.PROXY if site.get("proxy") else None
-            ).get_res(url=page_url)
+            ).get_res, url=page_url)
             _check_enclosure_limit(res)
             if res is None or res.status_code not in (200, 500):
                 logger.error(f"获取种子下载链接失败，请求失败：{page_url}，{res.status_code if res else ''}")
@@ -3727,7 +3826,7 @@ class IYUUAutoSeed(_PluginBase):
             candidates.sort(key=lambda item: 0 if self.__has_download_credential(item) else 1)
             logger.info(f"获取种子下载链接成功，候选 {len(candidates)} 条")
             return candidates[:self._page_candidate_limit]
-        except _EnclosureRateLimited:
+        except (_EnclosureRateLimited, SiteLimitReached):
             raise
         except Exception as e:
             logger.warn(f"获取种子下载链接失败：{str(e)}")

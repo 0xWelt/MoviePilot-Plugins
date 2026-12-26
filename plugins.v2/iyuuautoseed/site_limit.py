@@ -110,6 +110,8 @@ class LimitedTorrentHelper(TorrentHelper):
     仅包装本次取种的 HTTP 端口，保留宿主的缓存、重试、跳转安全检查和站点流控。
     """
 
+    authorize = None
+
     def __init__(self, budget: SiteBudget, key: str, limits: tuple, cache_only_reason: Optional[str] = None):
         """
         固定当前目标站，跨主机跳转仍从同一预算扣减。
@@ -143,15 +145,19 @@ class LimitedTorrentHelper(TorrentHelper):
         """
         if self.cache_only_reason:
             raise SiteLimitReached(self.cache_only_reason)
-        self.budget.check(self.key, self.limits)
+        if self.limits:
+            self.budget.check(self.key, self.limits)
 
         def request(**options):
             """
             每次 GET 或确认 POST 独立占用一次额度。
             """
+            if self.authorize:
+                self.authorize(options.get("url"))
             if self.refresh and self.refresh() != self.limits:
                 raise SiteLimitReached("站规或身份已变化，暂缓本次取种")
-            self.budget.check(self.key, self.limits, reserve=True)
+            if self.limits:
+                self.budget.check(self.key, self.limits, reserve=True)
             return http_port.request(**options)
 
         response = super()._request_torrent(SimpleNamespace(request=request), site, **request_options)

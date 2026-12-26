@@ -1221,3 +1221,48 @@ def test_cache_only_reuses_local_rss_key(reseed, outgoing):
     assert _download(reseed, "a.example", "download/{id}/{rsskey}")
     assert outgoing.calls == [0]
     reseed.request.assert_not_called()
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("same", 2), ("redirect-host", 1), ("redirect-port", 1), ("redirect-scheme", 1),
+    ("directory", 0), ("untrusted", 0), ("stale", 0), ("changed-after-wait", 0),
+])
+def test_verified_origin_through_torrent_helper(reseed, outgoing, monkeypatch, case, expected):
+    """真实取种入口和宿主跳转，HTTP 端口仅记录合成请求。"""
+    from app.application.torrent import download
+    from app.plugins.iyuuautoseed.site_identity import target
+
+    app = reseed.plugin
+    app._dual_mode = True
+    app._smart_fetch = False
+    app._event = SimpleNamespace(is_set=lambda: False)
+    app._request_rules = {"6": (0, 10, 30)}
+    app.get_config = lambda *_: None
+    site = dict(outgoing.site, url="https://entry.invalid/")
+    rows = [SimpleNamespace(**site, is_active=True)]
+    monkeypatch.setattr(iyuuautoseed, "SiteOper", lambda: SimpleNamespace(list_order_by_pri=lambda: rows))
+    reseed.sites.get_indexers.return_value = [site]
+    catalog = {3: dict(id=3, base_url="a.example", is_https=1, download_page="download.php?id={id}")}
+    app.iyuu_helper._sites = catalog
+    _, pinned = target(6, [site], catalog, rows, [])
+    submission = SimpleNamespace(site=pinned, active=lambda: True, run=Mock())
+    if case == "directory":
+        catalog[3]["base_url"] = "untrusted.invalid"
+    if case == "stale":
+        app.iyuu_helper._sites_stale = True
+        app.iyuu_helper._IyuuHelper__request_iyuu = Mock(side_effect=AssertionError("不能刷新"))
+    if case == "untrusted":
+        catalog[3]["download_page"] = "https://untrusted.invalid/file?id={id}"
+    if case == "changed-after-wait":
+        monkeypatch.setattr(download, "wait_for_site_request",
+                            lambda *_: setattr(rows[0], "url", "https://other.invalid"))
+    redirect = {"redirect-host": "https://other.invalid/file", "redirect-port": "https://entry.invalid:44/file",
+                "redirect-scheme": "http://entry.invalid/file"}.get(case, "/file")
+    outgoing.responses.extend([_response(302, Location=redirect), _response(200, TORRENT_CONTENT)])
+    app._IYUUAutoSeed__download_torrent(reseed.seed, reseed.service, "", "", submission=submission)
+    assert len(outgoing.calls) == expected
+    counts = app._site_budget._counts if app._site_budget else {}
+    assert counts.get("6", 0) == expected
+    assert submission.run.call_count == int(case == "same")
+    if case == "stale":
+        app.iyuu_helper._IyuuHelper__request_iyuu.assert_not_called()

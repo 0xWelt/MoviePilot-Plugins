@@ -160,6 +160,10 @@ def test_batch_uses_guard_and_never_adopts(shared, monkeypatch):
     app.total = app.realtotal = app.success = app.skipped = 0
     app.iyuu_helper = Mock(fallback_attempted=False)
     app.iyuu_helper.get_torrent_url.return_value = ("https://s2.invalid/", "download")
+    app.iyuu_helper.current_catalog.return_value = {"2": {"base_url": "https://s2.invalid/"}}
+    app.get_config = lambda *_: None
+    row = Mock(id=2, domain="s2.invalid", url="https://s2.invalid/", is_active=True)
+    monkeypatch.setattr(plugin, "SiteOper", lambda: Mock(list_order_by_pri=lambda: [row]))
     source = job.source[1]
     seed = dict(sid=2, info_hash=job.expected, torrent_id=3)
     app.iyuu_helper.get_seed_info.return_value = ({source: {"torrent": [seed, dict(seed, sid=99)]}}, "", 0)
@@ -168,10 +172,11 @@ def test_batch_uses_guard_and_never_adopts(shared, monkeypatch):
     app._IYUUAutoSeed__adopt_recheck_torrents = Mock()
     helper = Mock()
     helper.check.return_value = (False, "")
+    helper.get_indexers.return_value = [job.site]
     monkeypatch.setattr(plugin, "SitesHelper", lambda: helper)
     fetch = Mock()
     fetch.download_torrent.return_value = (None, content, None, None, "")
-    monkeypatch.setattr(plugin, "TorrentHelper", lambda: fetch)
+    monkeypatch.setattr(plugin, "LimitedTorrentHelper", lambda *args: fetch)
     for _ in range(2):
         app._IYUUAutoSeed__seed_torrents([{"hash": source}], shared[2][0], set(),
                                          managed=(dual, "node-0", app._generation))

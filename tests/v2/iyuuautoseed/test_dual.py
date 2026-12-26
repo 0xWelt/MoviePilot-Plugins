@@ -84,8 +84,9 @@ def pair(tmp_path, monkeypatch):
 
 
 def plan(dual):
-    return dual.plan([1, 2], [dict(id=i, domain=f"s{i}.invalid") for i in (1, 2)],
-                     {str(i): dict(base_url=f"https://s{i}.invalid/") for i in (1, 2)})
+    sites = [dict(id=i, domain=f"s{i}.invalid", url=f"https://s{i}.invalid/") for i in (1, 2)]
+    return dual.plan([1, 2], sites, {str(i): dict(base_url=f"https://s{i}.invalid/") for i in (1, 2)},
+                     [NS(**s, is_active=True) for s in sites], [])
 
 
 @pytest.mark.parametrize("fault", ["ok", "disabled", "rename", "alias", "duplicate", "offline",

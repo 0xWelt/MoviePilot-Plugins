@@ -1,7 +1,7 @@
 """只派生当前站点的取种请求约束，站规与用户偏好独立。"""
 from dataclasses import dataclass
-from urllib.parse import urlsplit
 
+from .site_identity import resolve
 from .site_rules import read_site_rules
 
 
@@ -25,27 +25,11 @@ class FetchPlan:
         return "、".join(values) + "，" + self.reason
 
 
-def _domain(value):
-    host = urlsplit(value if "://" in value else "//" + value)
-    if not host.hostname or host.username or host.password:
-        raise ValueError
-    return host.hostname.removesuffix(".").lower()
-
-
 def plan(directory, site, manual, hosts, custom, *, now=None):
     """只以本机原始站点记录核对来源。预览和每次发送均调用本函数。"""
     try:
-        site_id = site["id"]
-        entries = [(s.id, "moviepilot", s.domain, s.is_active) for s in hosts]
-        entries += [(s["id"], "custom", s.get("domain") or s.get("url"), s.get("enabled", True))
-                    for s in custom]
-        (_, source, domain, enabled), = [s for s in entries if str(s[0]) == str(site_id)]
-        domain = _domain(domain)
-        if enabled is not True or sum(_domain(s[2]) == domain for s in entries if s[2]) != 1:
-            raise ValueError
-        if _domain(site.get("domain") or site["url"]) != domain or _domain(site.get("url") or domain) != domain:
-            raise ValueError
-        facts = read_site_rules(directory, site_id, source=source, domain=domain, now=now)
+        identity = resolve(site, hosts, custom)
+        facts = read_site_rules(directory, identity.site_id, source="moviepilot", domain=identity.domain, now=now)
     except (ValueError, AttributeError, TypeError, KeyError):
         return FetchPlan(manual, "站点身份或规则文件无法核实", blocked=True)
 
@@ -87,4 +71,4 @@ def plan(directory, site, manual, hosts, custom, *, now=None):
         notes.append("仅统计本插件，账号余量未知")
     limits = (interval, batch, daily) if origins else manual
     return FetchPlan(limits, "，".join(notes), tuple(sorted(windows.items())),
-                     blocked=not origins and manual is None, identity=facts.identity)
+                     blocked=not origins and manual is None, identity=(*facts.identity, identity.endpoint))

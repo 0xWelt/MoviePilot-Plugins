@@ -46,7 +46,7 @@ def test_protocol():
 def smart(tmp_path, monkeypatch):
     data = vector()
     save(tmp_path, data)
-    hosts = [NS(id=81001, name="Example", is_active=True, domain=DOMAIN)]
+    hosts = [NS(id=81001, name="Example", is_active=True, domain=DOMAIN, url=SITE["url"])]
     monkeypatch.setattr(mod, "SiteOper", lambda: NS(list_order_by_pri=lambda: hosts))
     monkeypatch.setattr(mod, "SitesHelper", lambda: NS(get_indexers=lambda: [SITE]))
     monkeypatch.setattr(mod, "settings", NS(CONFIG_PATH=tmp_path))
@@ -94,7 +94,7 @@ def test_identity(smart, tmp_path, fault):
     if fault == "duplicate":
         custom.append(SITE)
     if fault == "ambiguous":
-        hosts.append(NS(id=81003, domain=DOMAIN, is_active=True))
+        hosts.append(NS(id=81003, domain=DOMAIN, is_active=True, url=SITE["url"]))
     if fault in {"source", "custom"}:
         hosts.clear()
         custom.append(SITE)
@@ -112,7 +112,7 @@ def test_identity(smart, tmp_path, fault):
     if fault == "missing":
         (tmp_path / "site-rules.json").unlink()
     decision = plan(tmp_path, site, None, hosts, custom, now=1900100000 if fault == "stale" else NOW)
-    if fault in ("valid", "custom"):
+    if fault == "valid":
         assert not decision.blocked and decision.limits == (0, None, 17)
     else:
         assert decision.blocked
@@ -164,8 +164,8 @@ def test_revalidate_at_transport(smart, tmp_path, monkeypatch):
 
 def test_unchanged_manual_and_other_actions(smart, tmp_path):
     app, data, hosts = smart
-    other = dict(id=81002, domain="second.invalid")
-    hosts.append(NS(id=81002, name="Another", domain="second.invalid", is_active=True))
+    other = dict(id=81002, domain="second.invalid", url="https://second.invalid/")
+    hosts.append(NS(**other, name="Another", is_active=True))
     original = app._IYUUAutoSeed__fetch_plan(other)
     assert not original.blocked and original.limits == (3, 12, 40)
     data["sites"]["81001"][4]["windowType"] = "fixed"
@@ -202,3 +202,147 @@ def test_daily_only_and_expiry(smart, tmp_path):
     with pytest.raises(SiteLimitReached):
         SiteBudget(tmp_path).check("81001", initial, reserve=True)
     assert plan(tmp_path, SITE, None, hosts, [], now=1900100000).blocked
+
+
+def test_registered_alias_preview(smart):
+    app, _, hosts = smart
+    hosts[0].url = "https://entry.invalid:8443/"
+    index = dict(SITE, url=hosts[0].url)
+    result = app._IYUUAutoSeed__fetch_plan(index)
+    assert not result.blocked and result.limits == (3, 12, 17)
+
+
+@pytest.mark.parametrize("url", ["http://fixture.invalid", "https://fixture.invalid:444"])
+def test_same_host_other_origin(smart, url):
+    app, _, hosts = smart
+    hosts[0].url = SITE["url"]
+    assert app._IYUUAutoSeed__fetch_plan(dict(SITE, url=url)).blocked
+
+
+@pytest.mark.parametrize("entry", [DOMAIN, "https://entry.invalid/", "https://fixture.invalid/"])
+def test_registered_entry_on_both_modes(smart, monkeypatch, entry):
+    from app.plugins.iyuuautoseed.dual import targets
+
+    app, _, hosts = smart
+    hosts[0].url = "https://entry.invalid:443/"
+    site = dict(SITE, domain=entry, url="https://ENTRY.invalid/api/")
+    monkeypatch.setattr(mod, "SitesHelper", lambda: NS(get_indexers=lambda: [site]))
+    catalog = {"7": dict(base_url=DOMAIN, is_https=1)}
+    app.iyuu_helper = NS(strict_catalog=lambda: catalog)
+    record = dict(roles=dict(primary=dict(instanceKey="p", siteIds=[81001])))
+    assert "17 次" in app.get_page()[0]["text"]
+    expected = app._IYUUAutoSeed__smart_targets()["7"]
+    for enabled in (True, False):
+        app._smart_fetch = enabled
+        assert targets(record, [81001], [site], catalog, hosts, [])["7"] == ("p", expected)
+    alias = {"7": dict(base_url="entry.invalid", is_https=1)}
+    assert targets(record, [81001], [site], alias, hosts, [])["7"][0] == "p"
+
+
+@pytest.mark.parametrize("fault", [
+    "no-url", "alias", "origin", "port", "downgrade", "credentials", "collision", "catalog-duplicate",
+    "catalog-id", "catalog-port", "catalog-protocol", "flag", "index-duplicate", "index-source",
+    "id-type", "inactive", "shadow", "api", "empty-port", "zero-port", "scheme-relative",
+])
+def test_reject_unproved_targets(smart, fault):
+    from app.plugins.iyuuautoseed.dual import targets
+
+    _, _, hosts = smart
+    hosts[0].url = "https://entry.invalid/"
+    record = dict(roles=dict(primary=dict(instanceKey="p", siteIds=[81001])))
+    site = dict(SITE, url=hosts[0].url)
+    indexes, custom = [site], []
+    row = dict(base_url="https://fixture.invalid", id=7)
+    catalog = {"7": row}
+    if fault == "no-url":
+        hosts[0].url = None
+    if fault == "alias":
+        site["domain"] = site["url"] = row["base_url"] = "https://alien.invalid/"
+    if fault == "origin":
+        site["domain"] = "https://alien.invalid/"
+    if fault == "collision":
+        hosts.append(NS(id=2, domain="other.invalid", url=site["url"], is_active=False))
+    if fault == "catalog-duplicate":
+        catalog["8"] = dict(base_url=site["url"])
+    if fault == "catalog-id":
+        row["id"] = 9
+    if fault == "catalog-port":
+        row["base_url"] += ":444"
+    if fault == "catalog-protocol":
+        row["base_url"] = "http://fixture.invalid"
+    if fault == "flag":
+        row["is_https"] = 0
+    if fault == "index-duplicate":
+        indexes.append(site.copy())
+    if fault == "index-source":
+        site["source"] = "custom"
+    if fault == "id-type":
+        site["id"] = "81001"
+    if fault == "inactive":
+        hosts[0].is_active = False
+    if fault == "shadow":
+        custom.append(dict(site, id="81001"))
+    urls = dict(port="https://entry.invalid:444", downgrade="http://entry.invalid",
+                credentials="https://user@entry.invalid", api="https://other.invalid/api")
+    urls.update({"empty-port": "https://entry.invalid:", "zero-port": "https://entry.invalid:0",
+                 "scheme-relative": "//entry.invalid/"})
+    if fault in urls:
+        site["url"] = urls[fault]
+    with pytest.raises(ValueError):
+        targets(record, [81001], indexes, catalog, hosts, custom)
+
+
+@pytest.mark.parametrize("mode", ["smart", "dual", "both"])
+@pytest.mark.parametrize("fault", ["ok", "port", "host", "downgrade", "drift", "directory", "index", "stop"])
+def test_guard_at_actual_send(smart, monkeypatch, mode, fault):
+    from app.plugins.iyuuautoseed.site_identity import target
+
+    app, _, hosts = smart
+    app._smart_fetch, app._dual_mode = mode != "dual", mode != "smart"
+    app._request_rules = {"*": (0, 10, 30)}
+    app._event = NS(is_set=lambda: False)
+    catalog = {"7": dict(base_url=DOMAIN, is_https=1)}
+    app.iyuu_helper = NS(current_catalog=lambda: catalog)
+    hosts[0].url = "https://entry.invalid/"
+    index = dict(SITE, url=hosts[0].url)
+    monkeypatch.setattr(mod, "SitesHelper", lambda: NS(get_indexers=lambda: [index]))
+    _, site = target(81001, [index], catalog, hosts, [])
+    key, cap, reason = app._IYUUAutoSeed__site_budget_status(site, DOMAIN)
+    assert key == "81001" and not reason
+    helper = object.__new__(site_limit.LimitedTorrentHelper)
+    helper.key, helper.budget, helper.limits = key, app._site_budget, cap
+    helper.cache_only_reason = helper.refresh = None
+    submission = NS(active=lambda: True) if app._dual_mode else None
+    helper.authorize = app._IYUUAutoSeed__authorize_fetch(site, 7, submission, cap)
+
+    def transport(self, port, site, **opts):
+        if fault == "drift":
+            hosts[0].url = "https://changed.invalid/"
+        if fault == "directory":
+            catalog["7"]["base_url"] = "https://entry.invalid/"
+        if fault == "index":
+            index["url"] = "https://other.invalid/"
+        if fault == "stop":
+            app._generation = object()
+        return port.request(**opts)
+
+    monkeypatch.setattr(site_limit.TorrentHelper, "_request_torrent", transport)
+    send = Mock()
+    url = dict(port="https://entry.invalid:444/file", host="https://alien.invalid/file",
+               downgrade="http://entry.invalid/file").get(fault, "https://entry.invalid:443/file")
+    if fault == "ok":
+        helper._request_torrent(send, site, url=url, method="GET")
+        helper._request_torrent(send, site, url=url, method="POST")
+        assert send.request.call_count == 2 and helper.budget._counts == {key: 2}
+        site["_iyuu_request"] = (helper.authorize, helper.budget, key, cap)
+        mod._site_request(site, send.post, url)
+        send.post.assert_called_once_with(url, allow_redirects=False)
+        assert helper.budget._counts == {key: 3}
+        with pytest.raises(SiteLimitReached):
+            mod._site_request(site, send.post, "https://alien.invalid/other")
+        assert send.post.call_count == 1 and helper.budget._counts == {key: 3}
+    else:
+        with pytest.raises(SiteLimitReached):
+            helper._request_torrent(send, site, url=url, method="GET")
+        send.request.assert_not_called()
+        assert not helper.budget._counts

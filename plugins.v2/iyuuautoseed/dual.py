@@ -1,33 +1,21 @@
 """显式双端辅种。每轮只保存身份快照，授权以提交时重读为准。"""
 from contextlib import contextmanager
-from urllib.parse import urlsplit
 
 from . import binding as b
 from .resources import Ledger
 from .claims import inventory
+from .site_identity import target
 
 
-def _host(value):
-    value = b.text(value)
-    parsed = urlsplit(value if "://" in value else "//" + value)
-    b.require(parsed.hostname and not parsed.username and not parsed.password)
-    return parsed.hostname.lower().rstrip(".")
-
-
-def targets(record, selected, indexers, catalog):
+def targets(record, selected, indexers, catalog, hosts, custom):
     """以本地 ID 和精确域名交叉核对，不接受站名、子串、重名或全量回退。"""
     b.require(isinstance(selected, list) and selected and len(set(selected)) == len(selected))
     result = {}
     for site_id in selected:
         b.positive(site_id)
-        site, = [s for s in indexers if s["id"] == site_id]
-        domain = _host(site["domain"])
-        b.require(_host(site.get("url") or site["domain"]) == domain)
-        b.require(sum(_host(s["domain"]) == domain for s in indexers) == 1)
+        sid, site = target(site_id, indexers, catalog, hosts, custom)
         role, = [r for r in record["roles"].values() if site_id in r["siteIds"]]
-        sid, = [str(k) for k, meta in catalog.items()
-                if meta.get("base_url") and _host(meta["base_url"]) == domain]
-        b.require(sid.isdecimal() and str(b.positive(int(sid))) == sid and sid not in result)
+        b.require(sid not in result)
         result[sid] = (role["instanceKey"], site)
     return result
 
@@ -47,8 +35,8 @@ class Dual:
             check()
             yield record, clients, check
 
-    def plan(self, selected, indexers, catalog):
+    def plan(self, selected, indexers, catalog, hosts, custom):
         with self.snapshot() as (record, clients, _):
             inventory(clients)
-            self.routes = targets(record, selected, indexers, catalog)
+            self.routes = targets(record, selected, indexers, catalog, hosts, custom)
             return clients
