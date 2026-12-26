@@ -25,6 +25,7 @@ class IyuuHelper(object):
     # 站点清单待重拉标记：置位后下次取用才真正请求，失败时沿用上一次成功的清单
     _sites_stale = False
     # 本机站点子集上报查不到数据时置真，后续轮次直接按全量清单上报
+    _strict_sites = False
     _report_full_only = False
     # 本轮是否已尝试过回退全量，避免多个下载器批次重复撞同一件事
     _fallback_attempted = False
@@ -182,6 +183,16 @@ class IyuuHelper(object):
         """本轮是否已回退全量上报，供上层补充候选归属统计"""
         return self._fallback_attempted
 
+    def strict_catalog(self):
+        """双端要求本轮新清单，禁止失败后粘住旧身份或改为全量。"""
+        self._strict_sites = True
+        self._report_full_only = False
+        self.reset_sites()
+        sites = self.get_all_sites()
+        if self._sites_error or self._sites_stale or not sites:
+            raise ValueError("站点清单不可用")
+        return sites
+
     def set_report_sids(self, sids: list):
         """
         限定上报的站点 ID，只包含本机已配置、实际会参与辅种的站点
@@ -241,7 +252,10 @@ class IyuuHelper(object):
             self._sites_error = None
             self._sites_failed_at = 0.0
             self._sites_stale = False
-            return {site.get('id'): site for site in result.get('sites') or []}
+            entries = result.get("sites") or []
+            if self._strict_sites and len({str(site["id"]) for site in entries}) != len(entries):
+                raise ValueError("站点清单有歧义")
+            return {site.get("id"): site for site in entries}
         self._sites_error = msg or "未返回站点清单"
         self._sites_failed_at = time.time()
         logger.warning(f"获取IYUU站点列表失败：{self._sites_error}"
@@ -259,6 +273,8 @@ class IyuuHelper(object):
             # 保留站点清单的真实失败原因，排障时才不会被“站点哈希值”盖掉
             self._sid_sha1_error = self._sites_error or "未获取到站点清单"
             self._sid_sha1_code = None
+            return None
+        if self._strict_sites and not self._report_sids:
             return None
         if self._report_sids is not None and not self._report_sids:
             # 本机站点一个都没映射上时，子集上报必然查不到数据；改按全量上报，
@@ -336,7 +352,7 @@ class IyuuHelper(object):
             result, msg, code = self.__reseed_index(json_data, sha1)
         # 触发条件放宽（业务 404 或文案命中），但回退是否生效以重报结果为准
         # 本轮已经查到过数据后，单批 404 只可能是空批次，不再回退全量
-        if result is None and self._report_sids and not self._fallback_attempted \
+        if not self._strict_sites and result is None and self._report_sids and not self._fallback_attempted \
                 and not self._reseed_has_data and (
                 code == 404 or "未查询到可辅种数据" in (msg or "")):
             # 只上报本机站点时，账号在其它站点的可辅种数据会让服务端按子集检索不到；

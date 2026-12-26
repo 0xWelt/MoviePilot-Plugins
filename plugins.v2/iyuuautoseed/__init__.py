@@ -75,7 +75,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.45"
+    plugin_version = "2.46"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -98,6 +98,7 @@ class IYUUAutoSeed(_PluginBase):
     _skipverify = False
     _onlyonce = False
     _token = None
+    _dual_mode = False
     _downloaders = []
     # 辅种下载器
     _auto_downloader = None
@@ -244,6 +245,7 @@ class IYUUAutoSeed(_PluginBase):
         # 只有走完配置读取的实例才允许落盘，避免初始化顺序调整后静默失效
         self._config_loaded = False
 
+        self._dual_mode = (config or {}).get("dual_mode", False)
         self._site_request_limits = (config or {}).get("site_request_limits") or ""
         try:
             self._request_rules = parse_limits(self._site_request_limits)
@@ -290,7 +292,8 @@ class IYUUAutoSeed(_PluginBase):
             # 过滤掉已删除的站点
             all_sites = [site.id for site in SiteOper().list_order_by_pri()] + [site.get("id") for site in
                                                                                 self.__custom_sites()]
-            self._sites = [site_id for site_id in all_sites if site_id in self._sites]
+            if self._dual_mode is False:
+                self._sites = [site_id for site_id in all_sites if site_id in self._sites]
             self._config_loaded = True
             self.__update_config()
 
@@ -327,9 +330,10 @@ class IYUUAutoSeed(_PluginBase):
             self.__update_config()
 
             # 追加种子校验服务
-            self._scheduler.add_job(self.check_recheck, 'interval', minutes=3)
+            if self._dual_mode is False:
+                self._scheduler.add_job(self.check_recheck, 'interval', minutes=3)
             # 追加死辅种巡检服务：开关启用时注册；周期复用用户配置的执行周期
-            if self._dead_seed_clean:
+            if self._dual_mode is False and self._dead_seed_clean:
                 if self._cron:
                     self._scheduler.add_job(self.__clean_dead_cross_seeds, CronTrigger.from_crontab(self._cron))
                 else:
@@ -385,7 +389,7 @@ class IYUUAutoSeed(_PluginBase):
         return service
 
     def get_state(self) -> bool:
-        return True if self._enabled and self._cron and self._token and self._downloaders else False
+        return True if self._enabled and self._cron and self._token and (self._downloaders or self._dual_mode is True) else False
 
     @staticmethod
     def get_command() -> List[Dict[str, Any]]:
@@ -594,6 +598,16 @@ class IYUUAutoSeed(_PluginBase):
                                         }
                                     }
                                 ]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {'cols': 12},
+                                'content': [{
+                                    'component': 'VSwitch',
+                                    'props': {'model': 'dual_mode', 'label': '双端绑定（仅核验）',
+                                              'hint': '需指定目标站点并关闭主辅分离。来源由绑定确定，无默认回退。',
+                                              'persistent-hint': True}
+                                }]
                             },
                             {
                                 'component': 'VCol',
@@ -894,6 +908,7 @@ class IYUUAutoSeed(_PluginBase):
             "dead_seed_clean": False,
             "token": "",
             "downloaders": [],
+            "dual_mode": False,
             "auto_downloader": "",
             "sites": [],
             "site_request_limits": "",
@@ -918,6 +933,7 @@ class IYUUAutoSeed(_PluginBase):
             "dead_seed_clean": self._dead_seed_clean,
             "token": self._token,
             "downloaders": self._downloaders,
+            "dual_mode": self._dual_mode,
             "auto_downloader": self._auto_downloader,
             "sites": self._sites,
             "site_request_limits": self._site_request_limits,
@@ -1692,11 +1708,30 @@ class IYUUAutoSeed(_PluginBase):
         finally:
             self._round_lock.release()
 
+    def __dual_plan(self):
+        from app.schemas.types import SystemConfigKey
+        from .dual import Dual
+        if self._dual_mode is not True or self._auto_downloader or not self._sites:
+            raise ValueError("双端配置不完整")
+        dual = Dual(settings.CONFIG_PATH / "dual-qb",
+                    lambda: self.systemconfig.get(SystemConfigKey.Downloaders),
+                    lambda: DownloaderHelper().iterate_module_instances())
+        with dual.snapshot():
+            pass
+        return dual, dual.plan(self._sites, SitesHelper().get_indexers(), self.iyuu_helper.strict_catalog())
+
     def __run_auto_seed(self):
         """
         所有下载器和批次共用同一轮的站点预算。
         """
         if not self.iyuu_helper or self._request_rules is None:
+            return
+        if self._dual_mode is not False:
+            try:
+                self.__dual_plan()
+                logger.info("双端绑定核验完成，本版本不执行双端辅种")
+            except Exception:
+                logger.warning("双端绑定或目标站点核验失败，已暂停本轮")
             return
         services = self.service_infos
         if not services:
@@ -1952,7 +1987,7 @@ class IYUUAutoSeed(_PluginBase):
         """
         定时检查下载器中种子是否校验完成，校验完成且完整的自动开始辅种
         """
-        if not self._recheck_torrents:
+        if self._dual_mode is not False or not self._recheck_torrents:
             return
         if self._is_recheck_running:
             return
@@ -2056,7 +2091,7 @@ class IYUUAutoSeed(_PluginBase):
         注意：不可用 recheck 代替查盘——暂停态 recheck 缺文件仅转 stoppedDL，
         运行态 recheck 会触发重新下载。
         """
-        if not self._enabled or not self._labelsafterseed or not self._dead_seed_clean:
+        if self._dual_mode is not False or not self._enabled or not self._labelsafterseed or not self._dead_seed_clean:
             return
         seed_labels = {label.strip() for label in self._labelsafterseed.split(",") if label.strip()}
         if not seed_labels:
