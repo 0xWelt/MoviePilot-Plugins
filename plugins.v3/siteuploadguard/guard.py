@@ -75,7 +75,7 @@ def load(path):
     return data
 
 
-def preview(client, rules, history):
+def preview(client, rules, history, *, decisions=None, proposed=None):
     """
     全量实时只读预览，不修改新增边界或接管记录。
     """
@@ -85,11 +85,13 @@ def preview(client, rules, history):
         pair = identity(client, row, rules, history)
         if pair:
             matched[key] = pair
-    caps = targets(rules, matched)
+    caps = targets(rules, matched, decisions)
+    if proposed is not None:
+        proposed.update(caps)
     changes = Counter(
         site
         for key, (site, _) in matched.items()
-        if rows[key]["up_limit"] <= 0 or rows[key]["up_limit"] > caps[site]
+        if caps[site] is not None and (rows[key]["up_limit"] <= 0 or rows[key]["up_limit"] > caps[site])
     )
     return {
         "total": len(rows),
@@ -111,7 +113,8 @@ def suspend(folder):
 
 
 def reconcile(
-    client, rules, folder, binding, history, *, hint=None, restore="", running=lambda: True
+    client, rules, folder, binding, history, *, hint=None, restore="", running=lambda: True,
+    decisions=None, recheck=None, proposed=None,
 ):
     """
     序列化事件和定时补查。同一配置及下载器重启后沿用首次快照。
@@ -145,7 +148,7 @@ def reconcile(
             save(path, data)
             return {"baseline": len(rows)}
         batch = Batch(client, rules, history, running, path, data)
-        return batch.process(rows, hint, restore)
+        return batch.process(rows, hint, restore, decisions, recheck, proposed)
 
 
 class Batch:
@@ -248,7 +251,7 @@ class Batch:
                     record["status"] = "excluded"
         return matched
 
-    def process(self, rows, hint, restore):
+    def process(self, rows, hint, restore, decisions=None, recheck=None, proposed=None):
         """
         先匹配全组再分配。恢复模式仅可命中单个完整回执。
         """
@@ -256,7 +259,9 @@ class Batch:
             matched = self.match(rows, hint, restore)
         finally:
             self.checkpoint()
-        caps = {} if restore else targets(self.rules, matched)
+        caps = {} if restore else targets(self.rules, matched, decisions)
+        if proposed is not None:
+            proposed.update(caps)
         stats = Counter(total=len(rows), matched=len(matched))
         for key, pair in matched.items():
             row = rows[key]
@@ -272,29 +277,42 @@ class Batch:
                     return {"restored": 1}
                 continue
             cap = caps[pair[0]]
-            if 0 < row["up_limit"] <= cap:
+            if cap is None or 0 < row["up_limit"] <= cap:
                 continue
             if not record or record["status"] not in {"seen", "owned"}:
                 stats["uncovered"] += 1
                 continue
-            self.change(row, pair, record, cap)
+
+            def unchanged(site=pair[0]):
+                """
+                收紧前核对本轮依据，不用过期的派生值写入。
+                """
+                return recheck is None or recheck(self.rules[site]) == decisions[site]
+
+            self.change(row, pair, record, cap, unchanged=unchanged)
             stats["tightened"] += 1
         stats["pending"] = sum(r["status"] == "pending" for r in self.records.values())
         return {"restored": 0} if restore else dict(stats)
 
-    def change(self, row, expected, record, value, *, restoring=False):
+    def change(self, row, expected, record, value, *, restoring=False, unchanged=None):
         """
         写前保存意图，写后读回。中断时留下待核标记，不重新推送。
         """
         if not restoring and (value <= 0 or 0 < row["up_limit"] <= value):
             raise ValueError
+        previous = record.copy()
         record.update(status="pending", target=value)
         self.checkpoint()
         verify(self.client, row, self.rules, expected, self.history)
+        if unchanged and not unchanged():
+            record.clear()
+            record.update(previous)
+            self.checkpoint()
+            raise InterruptedError
         if not self.running():
             raise InterruptedError
         # qB 单项上传接口以 B/s 为单位，不支持原子比较并写入。
-        self.client.torrents_set_upload_limit(torrent_hashes=row["hash"], limit=value or -1)
+        self.client.torrents_set_upload_limit(torrent_hashes=row["hash"], limit=-1 if restoring and value == 0 else value)
         verify(self.client, dict(row, up_limit=value), self.rules, expected, self.history)
         record.update(status="restored" if restoring else "owned", current=value)
         self.checkpoint()

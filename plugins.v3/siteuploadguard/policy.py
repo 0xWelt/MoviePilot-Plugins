@@ -6,9 +6,12 @@ import hashlib
 import json
 import re
 from collections import Counter
+from decimal import Decimal
 from urllib.parse import urlsplit
 
 from bencode import BTFailure, bdecode
+
+from .speed import decide, upload_bps
 
 _HOST = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 _HASH = re.compile(r"[0-9a-f]{40}")
@@ -19,7 +22,7 @@ def digest(*values):
     """
     仅持久化不可直接用作下载器参数的摘要。
     """
-    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(values, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def unique_fields(pairs):
@@ -36,7 +39,7 @@ def parse_rules(text):
     """
     校验完整的来源字符串、主机和正整数预算，拒绝交叉归属。
     """
-    entries = json.loads(text, object_pairs_hook=unique_fields)
+    entries = json.loads(text, object_pairs_hook=unique_fields, parse_float=Decimal)
     if not isinstance(entries, list) or not entries:
         raise ValueError
     rules, hosts, sources = {}, set(), set()
@@ -67,9 +70,15 @@ def parse_rules(text):
                 if key == "trackers" and not _HOST.fullmatch(item):
                     raise ValueError
                 seen.add(item)
-        for key in ("limit_kib", "budget_kib"):
-            value = rule.get(key, rule["limit_kib"])
-            if type(value) is not int or not 1 <= value <= 2097151:
+        if "limit_kib" in rule:
+            value = rule["limit_kib"]
+            if type(value) not in (int, Decimal) or value < 0:
+                raise ValueError
+            if value:
+                upload_bps(value, "KiB/s")
+        if "budget_kib" in rule:
+            budget = rule["budget_kib"]
+            if not rule.get("limit_kib") or type(budget) is not int or not 1 <= budget <= 2097151:
                 raise ValueError
         rules[site] = rule
     return rules
@@ -154,7 +163,7 @@ def inventory(client):
     return rows
 
 
-def targets(rules, matched):
+def targets(rules, matched, decisions=None):
     """
     按整组任务数向下均分站点预算，包括暂停及存量任务。删除后不回升。
     """
@@ -162,11 +171,12 @@ def targets(rules, matched):
     caps = {}
     for site, count in counts.items():
         rule = rules[site]
-        cap = rule["limit_kib"] * 1024
-        if "budget_kib" in rule:
-            cap = min(cap, rule["budget_kib"] * 1024 // count)
-        if cap < 1024:
-            raise ValueError
+        cap = (decisions[site] if decisions is not None else decide(rule)).cap
+        if cap is not None and "budget_kib" in rule:
+            share = rule["budget_kib"] * 1024 // count
+            if share < 1024:
+                raise ValueError
+            cap = min(cap, share)
         caps[site] = cap
     return caps
 

@@ -5,6 +5,7 @@
 import copy
 import importlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -118,7 +119,7 @@ def recovery(tmp_path, key=A):
     return guard.receipt(data, token, data["records"][token])
 
 
-@pytest.mark.parametrize("bad", [0, -1, 0.5, True, "10", None, 2097152])
+@pytest.mark.parametrize("bad", [-1, 0.0001, True, "10", None, 2097152])
 @pytest.mark.parametrize("field", ["limit_kib", "budget_kib"])
 def test_invalid_limits(field, bad):
     """
@@ -354,7 +355,7 @@ def test_host_lifecycle(monkeypatch, client, tmp_path):
     context = SimpleNamespace(torrent_info=SimpleNamespace(site=7))
     obj.download_added(
         SimpleNamespace(
-            event_data=dict(downloader="demo", hash=A, task_action="created", context=context)
+            event_data={"downloader": "demo", "hash": A, "task_action": "created", "context": context}
         )
     )
     assert client.rows[A]["up_limit"] == 102400
@@ -489,3 +490,259 @@ def test_per_site_budget_and_small_allocations():
         policy.targets(rules, dict(matched, more=(7, "z")))
     with pytest.raises(ValueError):
         policy.parse_rules('[{"site":1,"site":2}]')
+
+
+def vector():
+    """
+    与共用 v1 测试一致，在合成规则上投影两个本地站点。
+    """
+    data = json.loads(Path(__file__).with_name("site_rules_v1.json").read_bytes())
+    first = {"source": "moviepilot", "domain": "fixture.invalid"}
+    data["identities"] = {"81001": first, "81002": dict(first, domain="second.invalid")}
+    return data
+
+
+@pytest.fixture(name="smart")
+def make_smart(client, tmp_path, monkeypatch):
+    """
+    只使用临时规则、内存站点和已连接的下载器桩，拒绝其他操作。
+    """
+    monkeypatch.setattr(guard.time, "time", lambda: 1900000100)
+    path = tmp_path / "site-rules.json"
+    path.write_text(json.dumps(vector()))
+    site = SimpleNamespace(id=81001, name="demo", domain="fixture.invalid", public=False, is_active=True)
+    sites = [site]
+    monkeypatch.setattr(plugin, "SiteOper", lambda: SimpleNamespace(list_order_by_pri=lambda: sites))
+    monkeypatch.setattr(plugin, "settings", SimpleNamespace(CONFIG_PATH=tmp_path))
+    obj = object.__new__(plugin.SiteUploadGuard)
+    obj.get_data_path = lambda: tmp_path
+    obj._history = allowed
+    client.transfer_upload_limit = Mock(return_value=400)
+    service = SimpleNamespace(instance=SimpleNamespace(qbc=client), config=SimpleNamespace(config={"host": "test"}))
+    helper = Mock()
+    helper.get_service.return_value = service
+    monkeypatch.setattr(plugin, "DownloaderHelper", lambda: helper)
+    rule = dict(RULE, site=site.id, limit_kib=2000)
+
+    def start(mode="new", enabled=True):
+        """
+        不回写表单或输入规则。
+        """
+        config = {"enabled": True, "mode": mode, "smart_mode": enabled, "downloader": "fixture", "rules": json.dumps([rule])}
+        before = config.copy()
+        obj.init_plugin(config)
+        assert config == before and obj.get_state()
+        helper.get_service.assert_called_with(name="fixture", type_filter="qbittorrent")
+
+    return SimpleNamespace(obj=obj, start=start, path=path, rule=rule, sites=sites, site=site)
+
+
+@pytest.mark.parametrize("manual,expected", [(0.5, 512), (1.5, 1536), (1024, 1048576), (2000, 1500000)])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_same_preview_and_apply(smart, client, enabled, manual, expected, monkeypatch):
+    """
+    核对单种限速精度、总限独立、仅新增与重复事件。手动模式不读站规。
+    """
+    if not enabled:
+        monkeypatch.setattr(plugin, "SiteOper", lambda: pytest.fail("手动不读站点"))
+        smart.path.unlink()
+        expected = int(manual * 1024)
+    smart.rule["limit_kib"] = manual
+    client.rows[A] = task()
+    smart.start("preview", enabled)
+    page = str(smart.obj.get_page())
+    assert f"单种 {expected} B/s" in page and "400 B/s" in page and "would_tighten" in page
+    assert "fixture.invalid" not in page and "source-A" not in page
+    assert ("12 Mbps" in page) == enabled
+    assert not client.torrents_set_upload_limit.called
+    smart.start("new", enabled)
+    client.rows[B] = task(B, added_on=1900000101)
+    smart.obj._run((B, 81001))
+    smart.obj._run()
+    assert client.rows[A]["up_limit"] == 0 and client.rows[B]["dl_limit"] == 1024
+    client.torrents_set_upload_limit.assert_called_once_with(torrent_hashes=B, limit=expected)
+
+
+@pytest.mark.parametrize("current", [1500000, 1464 * 1024, 511, 1])
+def test_no_second_writer(smart, client, current):
+    """
+    刷流或人工已写同值或更低值时，补查不接管。
+    """
+    smart.start()
+    client.rows[A] = task(added_on=1900000101, up_limit=current)
+    smart.obj._run()
+    smart.obj._run()
+    assert client.rows[A]["up_limit"] == current
+    client.torrents_set_upload_limit.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["missing", "ambiguous", "expired", "account", "conditional", "disabled", "changed"])
+def test_safe_fallback(smart, client, case):
+    """
+    合计、提示、无效身份和过期记录都不能生成单种上限，独立手填仍生效。
+    """
+    data = vector()
+    entry = data["sites"]["81001"][0]
+    if case == "ambiguous":
+        smart.sites.append(copy.copy(smart.site))
+    if case == "expired":
+        entry["validUntil"] = 1900000100
+    if case == "account":
+        smart.site.id = smart.rule["site"] = 81002
+        smart.site.domain = "second.invalid"
+    if case == "conditional":
+        entry["when"] = {"profile": "unknown"}
+    if case == "disabled":
+        smart.site.is_active = False
+    if case == "changed":
+        smart.site.domain = "changed.invalid"
+    if case == "missing":
+        smart.path.unlink()
+    else:
+        smart.path.write_text(json.dumps(data))
+    smart.start()
+    if case == "account":
+        assert "合计不折算" in str(smart.obj.get_page())
+    client.rows[A] = task(added_on=1900000101)
+    smart.obj._run()
+    client.torrents_set_upload_limit.assert_called_once_with(torrent_hashes=A, limit=2048000)
+
+
+@pytest.mark.parametrize("manual,label", [(0, "无限"), (None, "未设")])
+def test_distinguish_unset(smart, client, manual, label):
+    """
+    未设和显式无限仅代表无手填约束，都不能解除现值。
+    """
+    if manual is None:
+        del smart.rule["limit_kib"]
+    else:
+        smart.rule["limit_kib"] = manual
+    smart.start(enabled=False)
+    assert f"手填 {label}" in str(smart.obj.get_page())
+    client.rows[A] = task(added_on=1900000101)
+    smart.obj._run()
+    client.torrents_set_upload_limit.assert_not_called()
+    smart.start()
+    client.torrents_set_upload_limit.assert_called_once_with(torrent_hashes=A, limit=1500000)
+
+
+def test_stale_during_write(smart, client, tmp_path):
+    """
+    写前证据变化时中止，下一轮使用新值，不重新冻结或覆盖人工修改。
+    """
+    smart.start()
+    path = tmp_path / "journal.json"
+    initial = guard.load(path)
+    client.rows[A] = task(added_on=1900000101)
+    read = client.torrents_upload_limit.side_effect
+
+    def replace(**kw):
+        """
+        在最后一次读取时换成更严格的证据。
+        """
+        data = vector()
+        data["sites"]["81001"][0].update(value=513, unit="B/s")
+        smart.path.write_text(json.dumps(data))
+        return read(**kw)
+
+    client.torrents_upload_limit.side_effect = replace
+    smart.obj._run()
+    client.torrents_set_upload_limit.assert_not_called()
+    smart.obj._run()
+    assert client.rows[A]["up_limit"] == 513
+    client.rows[A]["up_limit"] = 99
+    smart.obj._run()
+    assert guard.load(path)["scope"] == initial["scope"]
+    assert client.torrents_set_upload_limit.call_count == 1
+
+
+@pytest.mark.parametrize("unit,value,expected", [
+    ("B/s", 0.5, None), ("B/s", 1, 1), ("B/s", 1023, 1023), ("KiB/s", 1.501, 1537),
+    ("MB/s", 1, 1000000), ("MiB/s", 1, 1048576), ("Mbps", 12, 1500000),
+])
+def test_byte_precision(smart, client, unit, value, expected):
+    """
+    不从已截断的 KiB/s 反推，最小正值以下禁止写入。
+    """
+    data = vector()
+    data["sites"]["81001"][0].update(value=value, unit=unit)
+    smart.path.write_text(json.dumps(data))
+    smart.start()
+    client.rows[A] = task(added_on=1900000101)
+    smart.obj._run()
+    if expected is None:
+        assert "跳过本次设置" in str(smart.obj.get_page())
+        client.torrents_set_upload_limit.assert_not_called()
+    else:
+        client.torrents_set_upload_limit.assert_called_once_with(torrent_hashes=A, limit=expected)
+
+
+@pytest.mark.parametrize("value", [0, 0.5])
+def test_manual_budget_still_integer(value):
+    """
+    手填总预算仍是正整数 KiB/s。
+    """
+    with pytest.raises(ValueError):
+        policy.parse_rules(json.dumps([dict(RULE, budget_kib=value)]))
+
+
+@pytest.mark.parametrize("manual,enabled,expected", [
+    (0.5, False, "512"), (1.5, True, "1536"), (2000, True, "1500000"),
+])
+def test_sdk_set_bytes(smart, client, monkeypatch, manual, enabled, expected):
+    """
+    使用宿主 SDK 的真实编码路径，拦截已构造的 HTTP 请求，绝不建立连接。
+    """
+    from urllib.parse import parse_qs
+
+    from qbittorrentapi import Client
+    from requests import Response, Session
+
+    sent = []
+
+    def capture(_session, request, **_):
+        """
+        仅允许一次单种上传 POST。
+        """
+        assert request.method == "POST" and request.url.endswith("/torrents/setUploadLimit")
+        sent.append(parse_qs(request.body))
+        response = Response()
+        response.status_code = 200
+        response._content = b""
+        response.request = request
+        response.url = request.url
+        return response
+
+    monkeypatch.setattr(Session, "send", capture)
+    sdk = Client(host="http://fixture.invalid", FORCE_SCHEME_FROM_HOST=True)
+    update = client.torrents_set_upload_limit.side_effect
+
+    def write(**kw):
+        """
+        请求被拦截后，同步内存下载器的读回值。
+        """
+        sdk.torrents_set_upload_limit(**kw)
+        update(**kw)
+
+    client.torrents_set_upload_limit.side_effect = write
+    smart.rule["limit_kib"] = manual
+    smart.start(enabled=enabled)
+    client.rows[A] = task(added_on=1900000101)
+    smart.obj._run()
+    assert sent == [{"hashes": [A], "limit": [expected]}]
+    assert client.rows[A]["up_limit"] == int(expected)
+
+
+def test_independent_total_and_budget(smart, client):
+    """
+    站点手填预算在单种之后收紧，qB 总限未知不推导单种值。
+    """
+    smart.rule["budget_kib"] = 10
+    client.transfer_upload_limit.side_effect = TimeoutError
+    client.rows[A] = task()
+    client.rows[B] = task(B)
+    smart.start("preview")
+    detail = str(smart.obj.get_page())
+    assert "只读） 待核" in detail and "本轮候选 5120 B/s" in detail
+    assert "单种 1500000 B/s" in detail and "手填合计 10 KiB/s" in detail
+    client.torrents_set_upload_limit.assert_not_called()

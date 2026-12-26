@@ -1,14 +1,15 @@
 {
   "SiteUploadGuard": {
     "name": "私有任务上传保护",
-    "description": "精确核对 Tracker 与种子来源，预览存量，仅收紧新增任务的上传上限。",
+    "description": "核对私有来源，可按本地已核站规和手填值收紧新增任务的单种上传上限。",
     "labels": "下载,限速",
-    "version": "1.0.0",
+    "version": "1.2.0",
     "icon": "Qbittorrent_A.png",
     "author": "0xWelt",
     "level": 1,
     "system_version": ">=3.3.10,<4",
     "history": {
+      "v1.2.0": "显式按本地已核规则计算单种上传上限，详情展示依据和总限，保留字节精度。",
       "v1.0.0": "支持存量预览、新增任务上传保护、站点预算及单项条件恢复。"
     }
   },
