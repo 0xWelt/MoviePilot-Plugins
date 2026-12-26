@@ -1,4 +1,17 @@
 {
+  "SiteUploadGuard": {
+    "name": "私有任务上传保护",
+    "description": "精确核对 Tracker 与种子来源，预览存量，仅收紧新增任务的上传上限。",
+    "labels": "下载,限速",
+    "version": "1.0.0",
+    "icon": "Qbittorrent_A.png",
+    "author": "0xWelt",
+    "level": 1,
+    "system_version": ">=3.3.10,<4",
+    "history": {
+      "v1.0.0": "支持存量预览、新增任务上传保护、站点预算及单项条件恢复。"
+    }
+  },
   "EpisodeFill": {
     "name": "智能元数据补全",
     "description": "按媒体库或文件夹补齐电影和电视剧分集的标题、简介及分集剧照，保留已有资料。支持试跑、NFO 备份和 Emby 单项刷新。",
