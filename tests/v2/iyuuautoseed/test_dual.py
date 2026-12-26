@@ -62,7 +62,7 @@ def test_protocol_bytes():
     base = Path(b.__file__).parent
     sibling = Path("plugins.v3/brushflow")
     for name, digest in {
-        "resources.py": "739e01e509cb852a47fd2d2acb3a5653f034ab28cf89f405d6321e37457ffdcd",
+        "resources.py": "68ac0c27e313ae14de4050f931691b58afbaeb05ced2b5276efe1e8654a57e1b",
         "binding.py": "2368d6f3db66b180a1e5e662d3bc0b40ab66cd9300e7e7119cffe438880dbd46",
     }.items():
         content = (base / name).read_bytes()

@@ -77,7 +77,7 @@ class Claim:
         detail = dict(instance=instance, site=site, hash=digest, action="recheck" if parent else "add",
                       selection=target.selection, size=sum(n for _, n in target.files))
         token = dual.ledger.reserve(op, owner, rev, keys, "read", read_only=True, detail=detail,
-                                    target_piece_count=pieces)
+                                    target_piece_count=pieces, group=parent.op if parent else None)
         return cls(dual.ledger, rev, owner, op, keys, detail, token)
 
     @property
@@ -88,8 +88,8 @@ class Claim:
     def marker(self):
         return "iyuu-" + self.owner[len(PREFIX):]
 
-    def transition(self, before, after):
-        self.ledger.transition(self.op, self.token, before, after, **self.identity)
+    def transition(self, before, after, evidence=None):
+        self.ledger.transition(self.op, self.token, before, after, evidence=evidence, **self.identity)
 
     def cancel_unsent(self):
         self.ledger.release(self.op, self.token, dict(self.identity, unsent=True))

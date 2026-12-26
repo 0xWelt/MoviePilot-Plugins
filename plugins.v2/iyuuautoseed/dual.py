@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 from . import binding as b
 from .resources import Ledger
-from .claims import audit, inventory
+from .claims import inventory
 
 
 def _host(value):
@@ -42,7 +42,6 @@ class Dual:
     def snapshot(self):
         with b.authority(self.root, seen=self.version) as (record, check):
             _, digest = check()
-            self.ledger.inspect()
             self.version = self.ledger.observe(record, digest, readonly=True)
             clients = b.clients(record, self.rows(), self.services())
             check()
@@ -50,6 +49,6 @@ class Dual:
 
     def plan(self, selected, indexers, catalog):
         with self.snapshot() as (record, clients, _):
-            self.previous = audit(self.ledger, inventory(clients))
+            inventory(clients)
             self.routes = targets(record, selected, indexers, catalog)
             return clients

@@ -214,3 +214,82 @@ def test_cross_path_writer_and_real_alias(shared, monkeypatch):
     with pytest.raises(b.Blocked):
         job.run(content)
     assert not sent and not dual.ledger.inspect()
+
+
+@pytest.mark.parametrize("change", ["same", "renew", "manual", "added", "file", "missing", "partial",
+                                    "stale", "foreign", "changed", "conflict", "revoke"])
+def test_resume_original_pair(shared, monkeypatch, change):
+    from app.plugins.iyuuautoseed.claims import Claim
+    from app.plugins.iyuuautoseed.dual import Dual
+    from .test_dual import plan
+    history = {}
+    job, content, sent = scenario(shared, monkeypatch)
+    job.history = history.__setitem__
+    assert job.preflight()
+    if change == "partial":
+        original = Claim.reconcile
+
+        def crash(claim, *args, **kwargs):
+            if claim.op == job.add.op:
+                raise InterruptedError
+            return original(claim, *args, **kwargs)
+
+        monkeypatch.setattr(Claim, "reconcile", crash)
+        with pytest.raises(b.Blocked):
+            job.run(content)
+    else:
+        job.run(content)
+    first = list(sent)
+    d, record, services, base, _ = shared
+    ledger = d.ledger
+    refs = ledger.inspect()
+    assert len(refs) == 2 and all(r["group"] == job.add.op for r in refs)
+    target = services[1].instance.qbc.torrents_info()[0]
+    if change == "manual":
+        target["state"] = "stoppedUP"
+    if change == "partial":
+        assert {r["state"] for r in refs} == {"checking", "seeding"}
+    if change == "added":
+        target["added_on"] += 1
+    if change == "file":
+        (base / "file").rename(base / "old")
+        (base / "file").write_bytes(b"data")
+    if change == "missing":
+        history.clear()
+    if change == "foreign":
+        target["tags"] = "other"
+    if change == "changed":
+        services[1].instance.qbc.torrents_files.side_effect = lambda **kw: [
+            dict(index=0, name="file", size=4, progress=1, priority=7)]
+    if change == "conflict":
+        other = ledger.reserve("peer", "another", 7, job.target.keys, "read", read_only=True)
+        ledger.transition("peer", other, "reserved", "sending", owner="another", revision=7)
+    if change != "same":
+        publish(d.root, dict(record, revision=9, revoked=change == "revoke"))
+    new = Dual(d.root, d.rows, d.services)
+    before = ledger.inspect()
+    if change == "revoke":
+        with pytest.raises(b.Blocked):
+            plan(new)
+    else:
+        plan(new)
+        follow = Submission(new, job.source[0], job.source[1], dict(sid=2, info_hash=job.expected),
+                            lambda: True, lookup=history.get)
+        if change in {"same", "renew", "stale"}:
+            assert follow.preflight() is False
+            assert all(r["revision"] == new.version[0] for r in ledger.inspect())
+            assert all(r["generation"] > old["generation"] and r["keys"] == old["keys"]
+                       for r, old in zip(ledger.inspect(), refs))
+            with b.authority(d.root):
+                with pytest.raises(b.Blocked):
+                    ledger.resume(job.add.op, owner=job.add.owner, revision=new.version[0],
+                                  expected=refs, evidence={})
+                with pytest.raises(b.Blocked):
+                    ledger.upgrade(job.add.op, job.add.token, job.add.owner, new.version[0],
+                                   job.add.keys, "read")
+        else:
+            with pytest.raises(b.Blocked):
+                follow.preflight()
+    if change not in {"same", "renew", "stale"}:
+        assert before == ledger.inspect()
+    assert sent == first

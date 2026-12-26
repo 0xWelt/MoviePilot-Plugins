@@ -75,7 +75,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.49"
+    plugin_version = "2.51"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -1734,8 +1734,6 @@ class IYUUAutoSeed(_PluginBase):
             try:
                 dual, services = self.__dual_plan()
                 self.iyuu_helper.set_report_sids([int(sid) for sid in dual.routes])
-                if dual.previous:
-                    logger.info(f"双端历史引用已核对 {len(dual.previous)} 条，不自动恢复旧任务")
             except Exception:
                 logger.warning("双端绑定或目标站点核验失败，已暂停本轮")
                 return
@@ -2327,9 +2325,10 @@ class IYUUAutoSeed(_PluginBase):
 
         try:
             submission = Submission(dual, origin, current_hash, seed, active, history=history,
+                                    lookup=lambda marker: self.get_data(key="dual.v1." + marker),
                                     manual=bool(self._skipverify and not self._auto_start))
-            submission.preflight()
-            self.__download_torrent(seed, service, "", "", submission=submission)
+            if submission.preflight():
+                self.__download_torrent(seed, service, "", "", submission=submission)
         except Exception:
             # 不向日志传递站点响应、路径或同步提交凭证。
             self.__skip("双端证据不足或操作待核对")

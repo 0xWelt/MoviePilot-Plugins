@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import binding as b
-from .claims import Claim, absent, hashes, inventory
+from .claims import PREFIX, Claim, absent, expected_keys, hashes, inventory
 from .resources import aliases
 from .shared_files import Layout, checked_files, layout, package, reuse, role_name, validate_name
 
@@ -70,7 +70,8 @@ def _readable(record, origin, destination, source, item, identity):
 
 
 class Submission:
-    def __init__(self, dual, origin, source_hash, seed, active, *, manual=False, history=None):
+    def __init__(self, dual, origin, source_hash, seed, active, *, manual=False, history=None, lookup=None):
+        self.lookup = lookup
         self.history = history
         self.manual = manual
         self.dual, self.active = dual, active
@@ -87,6 +88,7 @@ class Submission:
             b.require(self.active() and qb.supports_guard_claim() is True)
             b.require(not hasattr(self, "_client") or self._client is qb.qbc)
             self._client = qb.qbc
+            self._clients = clients
             live = inventory(clients)
             origin, digest = self.source
             row = live[self.source]
@@ -103,6 +105,10 @@ class Submission:
                 # 取种前先确认至少存在一条已验只读复用路径。
                 b.require(any(_readable(record, origin, self.instance, source, item, identity)
                               for item, identity in zip(source.files, source.identity)))
+            if not self.actual and self.lookup and self._resume(record, clients, live, source, verify):
+                verify()
+                yield qb, live, verify
+                return
             if not self.actual or adding:
                 absent(self.dual.ledger, live, self.expected, self.actual or self.expected,
                        skip=[claim.op] if claim else [])
@@ -114,10 +120,60 @@ class Submission:
             verify()
             yield qb, live, verify
 
+    def _evidence(self, row, files):
+        return dict(instance=self.instance, hash=self.actual, site=self.site["id"],
+                    aliases=sorted(k[2] for k in hashes(row)), added_on=row["added_on"],
+                    save_path=row["save_path"], state=row["state"], remaining=row["amount_left"],
+                    files=list(files), keys=set(self.target.keys) | hashes(row), moving=False,
+                    rechecking=row["state"] in {"checkingDL", "checkingUP", "checkingResumeData"},
+                    pending_write=False)
+
+    def _resume(self, record, clients, live, source, verify):
+        """仅核对候选命中的原组。复用两个独立引用，不重新加种、校验或启动。"""
+        ledger = self.dual.ledger
+        matched = ledger.inspect(expected_keys(self.expected) | aliases(self.expected))
+        if not matched:
+            return False
+        refs = [r for r in matched if r["owner"].startswith(PREFIX) and
+                r["detail"]["instance"] == self.instance and r["detail"]["site"] == self.site["id"]]
+        b.require(len(refs) == 2 and len({r["owner"] for r in refs}) == 1 and self.lookup)
+        add, = [r for r in refs if r["detail"]["action"] == "add"]
+        b.require(all(r["group"] == add["op"] and r["confirmed"] and r["state"] == "seeding" for r in refs))
+        marker = "iyuu-" + add["owner"][len(PREFIX):]
+        history = self.lookup(marker)
+        b.require(history and history["group"] == add["op"] and history["phase"] == "seeding")
+        b.require((history["source_instance"], history["source_hash"]) == self.source and
+                  history["source_added"] == self.original[1] and history["site"] == self.site["id"])
+        self.actual = add["detail"]["hash"]
+        b.require(history["target_instance"] == self.instance and history["expected"] == self.expected
+                  and history["actual"] == self.actual)
+        pair = self.instance, self.actual
+        row = live[pair]
+        b.require(row["state"] in {"uploading", "stalledUP", "queuedUP"} and not row.get("force_start"))
+        b.require(row["tags"].strip() == marker and not row.get("category")
+                  and row["added_on"] == history["target_added"])
+        b.require(not any(k != pair and hashes(v) & aliases(self.actual, self.expected) for k, v in live.items()))
+        _stable(row)
+        client = clients[self.instance].instance.qbc
+        raw = client.torrents_files(torrent_hash=self.actual)
+        files = checked_files(raw, complete=True)
+        self.target = reuse(record, self.source[0], self.instance, source, files)
+        top = b.canonical(row["content_path"])
+        b.require(top.parent == self.target.base and all((self.target.base / name).is_relative_to(top)
+                                                       for name, _ in files))
+        b.require(str(self.target.base) == row["save_path"] and self.target.selection == add["detail"]["selection"])
+        _protect(record, clients, live, self.target, pair)
+        _proof(client, row, files)
+        verify()
+        ledger.observe(*b.load_binding(self.dual.root))
+        ledger.resume(add["op"], owner=add["owner"], revision=record["revision"], expected=refs,
+                      evidence=self._evidence(row, raw))
+        return True
+
     def preflight(self):
         b.require(self.actual is None)
         with self._snapshot():
-            pass
+            return self.actual is None
 
     def _owned(self, qb, live, *, complete=False):
         key = self.instance, self.actual
@@ -140,7 +196,7 @@ class Submission:
     def _record(self, phase):
         """按本次独立标记留存来源与实包。不是以原哈希索引的联动删除清单。"""
         if self.history:
-            self.history(self.add.marker, dict(phase=phase, revision=self.add.revision,
+            self.history(self.add.marker, dict(phase=phase, revision=self.add.revision, group=self.add.op,
                                               source_instance=self.source[0], source_hash=self.source[1],
                                               source_added=self.original[1], target_instance=self.instance,
                                               expected=self.expected, actual=self.actual, target_added=self.added,
@@ -171,7 +227,15 @@ class Submission:
                     b.require(ok is True and (ids == [] or ids == [self.actual]))
                 else:
                     b.require(result is True)
-                claim.transition("sending", "checking")
+                # 实际 SDK 响应后、退出本次发布锁前重新核对。校验受理不等于通过。
+                observed, files = self._owned(qb, inventory(self._clients), complete=action == "start")
+                if action == "start":
+                    b.require(observed["state"] in {"uploading", "stalledUP", "queuedUP"})
+                    self._whole(qb, observed)
+                else:
+                    b.require(observed["state"] in STOPPED | {"checkingDL", "checkingUP", "checkingResumeData"})
+                verify()
+                claim.transition("sending", "checking", self._evidence(observed, files))
         except Exception:
             if sending:
                 # 请求可能已经到达。即使记录更新失败，sending 仍然阻止重发。
