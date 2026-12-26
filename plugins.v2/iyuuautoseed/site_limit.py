@@ -14,6 +14,8 @@ from typing import Optional
 
 from app.helper.torrent import TorrentHelper
 
+from .fetch_rules import FetchPlan
+
 
 class SiteLimitReached(Exception):
     """
@@ -64,9 +66,14 @@ class SiteBudget:
         :param limits: 最小间隔、每轮上限、滚动 24 小时上限
         :param reserve: 仅在 HTTP 端口即将发送时记账
         """
+        windows = ()
+        if isinstance(limits, FetchPlan):
+            if limits.blocked or not limits.limits:
+                raise SiteLimitReached(limits.reason)
+            windows, limits = limits.windows, limits.limits
         interval, per_round, daily = limits
         with self._lock:
-            if self._counts.get(key, 0) >= per_round:
+            if per_round is not None and self._counts.get(key, 0) >= per_round:
                 raise SiteLimitReached("单站本轮取种上限")
             try:
                 with closing(sqlite3.connect(self.path, timeout=0.5)) as db, db:
@@ -80,7 +87,12 @@ class SiteBudget:
                         "SELECT MAX(sent), COUNT(*) FROM requests WHERE site = ? AND sent > ?",
                         (key, cutoff)
                     ).fetchone()
-                    if count >= daily:
+                    for seconds, cap in windows:
+                        used, = db.execute("SELECT COUNT(*) FROM requests WHERE site = ? AND sent > ?",
+                                           (key, now - seconds)).fetchone()
+                        if used >= cap:
+                            raise SiteLimitReached(f"单站滚动 {seconds} 秒取种上限")
+                    if daily is not None and count >= daily:
                         raise SiteLimitReached("单站滚动 24 小时取种上限")
                     if last is not None and now < last + interval:
                         raise SiteLimitReached("单站取种间隔未到")
@@ -106,6 +118,7 @@ class LimitedTorrentHelper(TorrentHelper):
                 TorrentHelper.download_torrent).parameters:
             raise SiteLimitReached("宿主不支持逐请求取种限频")
         super().__init__()
+        self.refresh = None
         self.budget = budget
         self.key = key
         self.limits = limits
@@ -136,6 +149,8 @@ class LimitedTorrentHelper(TorrentHelper):
             """
             每次 GET 或确认 POST 独立占用一次额度。
             """
+            if self.refresh and self.refresh() != self.limits:
+                raise SiteLimitReached("站规或身份已变化，暂缓本次取种")
             self.budget.check(self.key, self.limits, reserve=True)
             return http_port.request(**options)
 

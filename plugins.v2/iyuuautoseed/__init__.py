@@ -75,7 +75,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.51"
+    plugin_version = "2.52"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -136,6 +136,7 @@ class IYUUAutoSeed(_PluginBase):
     _cf_challenge_reason = "Cloudflare 人机校验拦截"
     # 同一进程避免重叠任务重置轮内状态；滚动额度由独立计数文件跨进程协调。
     _round_lock = Lock()
+    _smart_fetch = False
     _site_request_limits = ""
     _request_rules = {}
     _site_budget = None
@@ -248,6 +249,7 @@ class IYUUAutoSeed(_PluginBase):
         self._config_loaded = False
 
         self._dual_mode = (config or {}).get("dual_mode", False)
+        self._smart_fetch = (config or {}).get("smart_fetch", False)
         self._site_request_limits = (config or {}).get("site_request_limits") or ""
         try:
             self._request_rules = parse_limits(self._site_request_limits)
@@ -674,6 +676,16 @@ class IYUUAutoSeed(_PluginBase):
                             {
                                 'component': 'VCol',
                                 'props': {'cols': 12},
+                                'content': [{
+                                    'component': 'VSwitch',
+                                    'props': {'model': 'smart_fetch', 'label': '智能取种限频',
+                                              'hint': '按已核站规和手填值取严。保存后在详情查看各站生效值及依据。',
+                                              'persistent-hint': True}
+                                }]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {'cols': 12},
                                 'content': [
                                     {
                                         'component': 'VTextarea',
@@ -913,6 +925,7 @@ class IYUUAutoSeed(_PluginBase):
             "dual_mode": False,
             "auto_downloader": "",
             "sites": [],
+            "smart_fetch": False,
             "site_request_limits": "",
             "nopaths": "",
             "nolabels": "",
@@ -922,7 +935,29 @@ class IYUUAutoSeed(_PluginBase):
         }
 
     def get_page(self) -> List[dict]:
-        pass
+        """只读展示保存配置下的生效值，不触发预算或站点访问。"""
+        if self._smart_fetch is not True:
+            return []
+        result = []
+        for site in SitesHelper().get_indexers() or []:
+            if self._sites and site.get("id") not in self._sites:
+                continue
+            decision = self.__fetch_plan(site)
+            result.append({"component": "VAlert",
+                           "props": {"type": "warning" if decision.blocked else "info", "variant": "tonal"},
+                           "text": f"{site.get('name') or '站点'} ({site.get('id')}) · {decision.describe()}"})
+        return result
+
+    def __fetch_plan(self, site):
+        from .fetch_rules import FetchPlan, plan
+        if self._request_rules is None or self._smart_fetch is not True:
+            return FetchPlan(None, "限频配置无效或已变化", blocked=True)
+        key = str(site.get("id"))
+        manual = self._request_rules.get(key, self._request_rules.get("*"))
+        try:
+            return plan(settings.CONFIG_PATH, site, manual, SiteOper().list_order_by_pri(), self.__custom_sites())
+        except Exception:
+            return FetchPlan(manual, "无法读取站点身份", blocked=True)
 
     def __update_config(self):
         self.update_config({
@@ -938,6 +973,7 @@ class IYUUAutoSeed(_PluginBase):
             "dual_mode": self._dual_mode,
             "auto_downloader": self._auto_downloader,
             "sites": self._sites,
+            "smart_fetch": self._smart_fetch,
             "site_request_limits": self._site_request_limits,
             "notify": self._notify,
             "nolabels": self._nolabels,
@@ -2510,7 +2546,12 @@ class IYUUAutoSeed(_PluginBase):
         key = str(site["id"]) if site.get("id") is not None else domain
         if self._request_rules is None:
             return key, None, "单站取种限频配置无效"
-        limits = self._request_rules.get(key, self._request_rules.get("*"))
+        if self._smart_fetch is not False:
+            limits = self.__fetch_plan(site)
+            if limits.blocked:
+                return key, None, limits.reason
+        else:
+            limits = self._request_rules.get(key, self._request_rules.get("*"))
         if limits:
             try:
                 if self._site_budget is None:
@@ -2625,6 +2666,10 @@ class IYUUAutoSeed(_PluginBase):
         if submission and cache_only_reason:
             self.__skip_limit(site_info, cache_only_reason)
             return False
+        if self._smart_fetch is True and limits and limits.limits[1] is None:
+            if self.__touch_site_round_limit(site_domain):
+                self.__skip_limit(site_info, "单站本轮限额")
+                return False
         if not limits and (cache_only_reason or self.__touch_site_round_limit(site_domain)):
             self.__skip_limit(site_info, cache_only_reason or "单站本轮限额")
             return False
@@ -2682,6 +2727,8 @@ class IYUUAutoSeed(_PluginBase):
             try:
                 helper = (LimitedTorrentHelper(self._site_budget, key, limits, cache_only_reason)
                           if limits else TorrentHelper())
+                if limits and self._smart_fetch is True:
+                    helper.refresh = lambda: self.__fetch_plan(site_info)
                 _, candidate, _, _, msg = helper.download_torrent(
                     url=candidate_url,
                     cookie=site_info.get("cookie") if use_cookie else None,
