@@ -309,3 +309,48 @@ def test_source_independent_site_budget(tmp_path):
     assert status({"id": 2}, "b.invalid")[2]
     app._site_budget = None
     assert "24 小时" in status({"id": 2}, "a.invalid")[2]
+
+
+@pytest.mark.parametrize("fault, stage", [
+    ("binding", "绑定与客户端"), ("index", "宿主索引"), ("catalog", "IYUU 目录"),
+    ("inventory", "双端任务清单"), ("site", "目标站点及路由"),
+    ("protocol", "目录与登记入口匹配"), ("report", "上报范围"),
+])
+def test_dual_preflight_logs_only_fixed_stage(pair, monkeypatch, fault, stage):
+    from app.plugins import iyuuautoseed as mod
+
+    dual, _, _, services = pair
+    app = object.__new__(IYUUAutoSeed)
+    app._dual_mode, app._sites, app._request_rules = True, [1, 2], {}
+    app.iyuu_helper = Mock()
+    app._IYUUAutoSeed__dual_client = lambda: dual
+    sites = [dict(id=i, domain=f"s{i}.invalid", url=f"https://s{i}.invalid/") for i in app._sites]
+    hosts = [NS(**site, is_active=True) for site in sites]
+    app.get_config = lambda *_: None
+    indexers = Mock(return_value=sites)
+    monkeypatch.setattr(mod, "SitesHelper", lambda: NS(get_indexers=indexers))
+    monkeypatch.setattr(mod, "SiteOper", lambda: NS(list_order_by_pri=lambda: hosts))
+    log = Mock()
+    monkeypatch.setattr(mod, "logger", log)
+    catalog = {i: dict(base_url=site["domain"], is_https=2) for i, site in enumerate(sites, 1)}
+    app.iyuu_helper.strict_catalog.return_value = catalog
+    failure = RuntimeError("secret.invalid")
+    if fault == "binding":
+        services.pop()
+    if fault == "index":
+        indexers.side_effect = failure
+    if fault == "catalog":
+        app.iyuu_helper.strict_catalog.side_effect = failure
+    if fault == "inventory":
+        services[0].instance.qbc.torrents_info.side_effect = failure
+    if fault == "site":
+        hosts[0].is_active = False
+    if fault == "protocol":
+        catalog[2]["is_https"] = 0
+    if fault == "report":
+        app.iyuu_helper.set_report_sids.side_effect = failure
+    app._IYUUAutoSeed__run_auto_seed()
+    log.warning.assert_called_once_with(f"双端预检失败（{stage}），已暂停本轮")
+    app.iyuu_helper.get_seed_info.assert_not_called()
+    if fault != "report":
+        app.iyuu_helper.set_report_sids.assert_not_called()

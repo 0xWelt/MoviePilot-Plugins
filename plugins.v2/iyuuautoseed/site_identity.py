@@ -59,7 +59,9 @@ class Identity:
             except (TypeError, ValueError):
                 continue
             if flag is not None:
-                require(type(flag) is int and flag in (0, 1) and flag == int(self.endpoint[0] == "https"))
+                # 与拼接 API 入口的规则一致，1 和 2 都表示 HTTPS。保留原值供发送前复核。
+                require(type(flag) is int and flag in (0, 1, 2))
+                require((flag != 0) == (self.endpoint[0] == "https"))
             key = str(sid)
             require(re.fullmatch("[1-9][0-9]*", key) and str(meta.get("id", sid)) == key)
             matches.append((key, url, flag))
@@ -101,8 +103,15 @@ def registered(site_id, indexers, hosts, custom):
     return dict(site, _iyuu_identity=identity)
 
 
+class CatalogMismatch(ValueError):
+    """本地登记已核实，但本轮目录无法与之唯一匹配。"""
+
+
 def target(site_id, indexers, catalog, hosts, custom):
     site = registered(site_id, indexers, hosts, custom)
-    match = site["_iyuu_identity"].catalog(catalog)
+    try:
+        match = site["_iyuu_identity"].catalog(catalog)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise CatalogMismatch("目录与登记入口不匹配") from None
     site["_iyuu_catalog"] = match
     return match[0], site

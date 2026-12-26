@@ -293,7 +293,7 @@ def test_reject_unproved_targets(smart, fault):
 
 
 @pytest.mark.parametrize("mode", ["smart", "dual", "both"])
-@pytest.mark.parametrize("fault", ["ok", "port", "host", "downgrade", "drift", "directory", "index", "stop"])
+@pytest.mark.parametrize("fault", ["ok", "port", "host", "downgrade", "drift", "directory", "flag", "index", "stop"])
 def test_guard_at_actual_send(smart, monkeypatch, mode, fault):
     from app.plugins.iyuuautoseed.site_identity import target
 
@@ -320,6 +320,8 @@ def test_guard_at_actual_send(smart, monkeypatch, mode, fault):
             hosts[0].url = "https://changed.invalid/"
         if fault == "directory":
             catalog["7"]["base_url"] = "https://entry.invalid/"
+        if fault == "flag":
+            catalog["7"]["is_https"] = 2
         if fault == "index":
             index["url"] = "https://other.invalid/"
         if fault == "stop":
@@ -346,3 +348,31 @@ def test_guard_at_actual_send(smart, monkeypatch, mode, fault):
             helper._request_torrent(send, site, url=url, method="GET")
         send.request.assert_not_called()
         assert not helper.budget._counts
+
+
+@pytest.mark.parametrize("entry", [DOMAIN, "entry.invalid", "https://entry.invalid/"])
+def test_https_catalog_flag_two_keeps_registered_endpoint(smart, monkeypatch, entry):
+    from app.plugins.iyuuautoseed.dual import targets
+
+    app, _, hosts = smart
+    hosts[0].url = "https://entry.invalid/"
+    site = dict(SITE, domain=hosts[0].url, url=hosts[0].url)
+    catalog = {"7": dict(base_url=entry, is_https=2)}
+    monkeypatch.setattr(mod, "SitesHelper", lambda: NS(get_indexers=lambda: [site]))
+    app.iyuu_helper = NS(strict_catalog=lambda: catalog)
+    expected = app._IYUUAutoSeed__smart_targets()["7"]
+    assert expected["_iyuu_catalog"] == ("7", entry, 2)
+    assert expected["_iyuu_identity"].endpoint == ("https", "entry.invalid", 443)
+    record = dict(roles=dict(primary=dict(instanceKey="p", siteIds=[81001])))
+    assert targets(record, [81001], [site], catalog, hosts, [])["7"] == ("p", expected)
+
+
+@pytest.mark.parametrize("scheme, flag", [
+    ("http", 2), ("https", 0), ("https", True), ("https", 2.0), ("https", "2"), ("https", 3),
+])
+def test_catalog_rejects_protocol_mismatch_and_invalid_flags(scheme, flag):
+    from app.plugins.iyuuautoseed.site_identity import Identity
+
+    identity = Identity(1, DOMAIN, (scheme, "entry.invalid", 443 if scheme == "https" else 80))
+    with pytest.raises(ValueError):
+        identity.catalog({"7": dict(base_url=DOMAIN, is_https=flag)})

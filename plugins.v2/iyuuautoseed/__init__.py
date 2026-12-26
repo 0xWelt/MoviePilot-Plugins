@@ -87,7 +87,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.53"
+    plugin_version = "2.54"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -1766,18 +1766,14 @@ class IYUUAutoSeed(_PluginBase):
             self._smart_routes = {}
             self._round_lock.release()
 
-    def __dual_plan(self):
+    def __dual_client(self):
         from app.schemas.types import SystemConfigKey
         from .dual import Dual
         if self._dual_mode is not True or self._auto_downloader or not self._sites:
             raise ValueError("双端配置不完整")
-        dual = Dual(settings.CONFIG_PATH / "dual-qb",
+        return Dual(settings.CONFIG_PATH / "dual-qb",
                     lambda: self.systemconfig.get(SystemConfigKey.Downloaders),
                     lambda: DownloaderHelper().iterate_module_instances())
-        with dual.snapshot():
-            pass
-        return dual, dual.plan(self._sites, SitesHelper().get_indexers(), self.iyuu_helper.strict_catalog(),
-                               SiteOper().list_order_by_pri(), self.__custom_sites())
 
     def __run_auto_seed(self):
         """
@@ -1789,10 +1785,22 @@ class IYUUAutoSeed(_PluginBase):
         generation = self._generation
         if self._dual_mode is not False:
             try:
-                dual, services = self.__dual_plan()
+                dual = self.__dual_client()
+                with dual.snapshot():
+                    pass
+                dual.stage = "宿主索引"
+                indexers = SitesHelper().get_indexers()
+                dual.stage = "IYUU 目录"
+                catalog = self.iyuu_helper.strict_catalog()
+                dual.stage = "站点登记"
+                services = dual.plan(self._sites, indexers, catalog, SiteOper().list_order_by_pri(),
+                                     self.__custom_sites())
+                dual.stage = "上报范围"
                 self.iyuu_helper.set_report_sids([int(sid) for sid in dual.routes])
             except Exception:
-                logger.warning("双端绑定或目标站点核验失败，已暂停本轮")
+                # 仅记录固定阶段，不输出外部异常、站点身份或客户端配置。
+                stage = dual.stage if dual is not None else "双端配置或账本"
+                logger.warning(f"双端预检失败（{stage}），已暂停本轮")
                 return
         else:
             services = self.service_infos
