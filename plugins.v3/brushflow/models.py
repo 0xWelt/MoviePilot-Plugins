@@ -66,6 +66,7 @@ class BrushTaskPayload(BaseModel):
     del_no_free: bool = False
     qb_category: Optional[str] = None
     strict_admission: bool = False
+    smart_mode: bool = Field(False, strict=True)
     min_free_minutes: Optional[int] = Field(None, gt=0)
     non_hr_label: Optional[str] = None
     site_hr_active: bool = False

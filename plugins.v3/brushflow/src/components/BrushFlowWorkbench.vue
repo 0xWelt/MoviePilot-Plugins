@@ -186,6 +186,11 @@ function openEditTask() {
   editorOpen.value = true
 }
 
+// 编辑器只提交草稿到只读预览，不触发保存或调度。
+async function previewRules(task) {
+  return unwrapResponse(await props.api.post(`${pluginBase.value}/rules/preview`, task))
+}
+
 // 通过任务 API 创建或更新任务并刷新调度状态。
 async function saveTask(task) {
   saving.value = true
@@ -838,6 +843,7 @@ defineExpose({ loadStatus, refreshAll, loading, saving })
     <TaskEditorDialog
       v-model="editorOpen"
       :task="editorTask"
+      :preview-rules="previewRules"
       :sites="status.options.sites"
       :downloaders="status.options.downloaders"
       :global-dynamic-delete="Boolean(status.global_proxy_delete)"

@@ -203,7 +203,7 @@ class Router:
             require(count < app._global_maxdlcount and local < task.maxdlcount, "并发已满")
         return outstanding
 
-    def add(self, app, task, torrent, records, content, validate):
+    def add(self, app, task, torrent, records, content, validate, *, decision=None):
         """先预占，再锁内实查。提交边界之后的失败保留引用和记录，仅由检查对账。"""
         self.verify_task(task)
         with self.snapshot(task, expected=app._task_context.version, readonly=False, writing=True) as (binding, version, role, _, live, check):
@@ -239,7 +239,8 @@ class Router:
                 app._save_current_task_data("torrents", records)
                 require(app._current_task_data("torrents") == records)
                 require([r["op"] for r in self.ledger.inspect(keys | {SLOT})] == [op])
-                limit = int(task.up_speed * 1024) if task.up_speed else None
+                upload = decision.upload if decision else task.up_speed
+                limit = int(upload * 1024) if upload else None
                 require(limit is None or limit > 0)
                 if role["uploadLimitBps"]:
                     limit = min(limit or role["uploadLimitBps"], role["uploadLimitBps"])
@@ -250,7 +251,9 @@ class Router:
                 require(not collision(inventory(latest), keys, binding=binding))
                 require(candidate(role, task, torrent, content)[3] == keys)
                 require(shutil.disk_usage(task.save_path).free >= size + outstanding)
-                require(app._evaluate_site_ratio_control(task)[0] and not app._strict_candidate(task, torrent))
+                require(app._evaluate_site_ratio_control(task)[0])
+                latest_rules = app._site_decision(task)
+                require(latest_rules == decision and not app._strict_candidate(task, torrent, latest_rules))
                 check()
                 require(qb.supports_guard_claim() is True)
                 self.ledger.transition(op, token, "reserved", "sending", owner=owner, revision=version[0])
