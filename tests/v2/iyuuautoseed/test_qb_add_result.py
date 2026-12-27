@@ -879,10 +879,12 @@ def _entered_hashes(plugin, service, torrents, monkeypatch):
     plugin._hash_names = {}
     plugin._notify = False
     service.instance.get_completed_torrents.return_value = torrents
-    monkeypatch.setattr(
-        plugin, "_IYUUAutoSeed__seed_torrents",
-        lambda hash_strs, service, completed_hashes_downloader, **_kwargs:
-        entered.extend(item["hash"] for item in hash_strs))
+
+    def capture(hash_strs, service, completed_hashes_downloader, **_kwargs):
+        assert completed_hashes_downloader == {item["hash"] for item in torrents}
+        entered.extend(item["hash"] for item in hash_strs)
+
+    monkeypatch.setattr(plugin, "_IYUUAutoSeed__seed_torrents", capture)
     monkeypatch.setattr(plugin.iyuu_helper, "reset_sites", lambda: None)
     monkeypatch.setattr(plugin, "_IYUUAutoSeed__update_config", lambda: None)
     monkeypatch.setattr(type(plugin), "service_infos",
@@ -890,6 +892,18 @@ def _entered_hashes(plugin, service, torrents, monkeypatch):
 
     plugin.auto_seed()
     return entered
+
+
+@pytest.mark.parametrize("exclusions", [None, "刷流,辅种"])
+def test_managed_targets_remain_visible_but_never_become_sources(reseed, monkeypatch, exclusions):
+    """完整受管标记不依赖用户标签设置，普通相似文本仍可作来源。"""
+    marker = "iyuu-0123456789ab4def8123456789abcdef"
+    tags = [marker, f"已整理, {marker} ,其他", "已整理, 刷流, 刷流-01234567", "已整理, 辅种",
+            "", "iyuu-记录", "前缀" + marker, marker + "0", marker[:-1], marker[:-1] + "g", marker.upper()]
+    torrents = [_completed(f"{i:040x}", tags=tag) for i, tag in enumerate(tags, 1)]
+    reseed.plugin._nolabels = exclusions
+    sources = _entered_hashes(reseed.plugin, reseed.service, torrents, monkeypatch)
+    assert sources == [row["hash"] for row in torrents[4 if exclusions else 2:]]
 
 
 def test_dead_swarm_torrent_is_not_treated_as_incomplete(reseed, monkeypatch):

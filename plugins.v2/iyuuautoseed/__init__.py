@@ -87,7 +87,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.54"
+    plugin_version = "2.55"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -1911,6 +1911,10 @@ class IYUUAutoSeed(_PluginBase):
 
                 # 获取种子标签
                 torrent_labels = self.__get_label(torrent=torrent, dl_type=service.type)
+                # 受管辅种只从匹配来源中排除，保留在已完成清单和双端对账中。
+                if service.type == "qbittorrent" and any(
+                        re.fullmatch(r"iyuu-[0-9a-f]{32}", tag) for tag in torrent_labels):
+                    continue
                 if torrent_labels and self._nolabels:
                     is_skip = False
                     for label in self._nolabels.split(','):
