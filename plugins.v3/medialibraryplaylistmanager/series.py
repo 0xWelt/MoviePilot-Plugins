@@ -94,6 +94,31 @@ def unlocked(row):
     return row.get("LockData") is False and row.get("LockedFields") == []
 
 
+def series_alias(candidate, reference):
+    """
+    只接受明确的系列序号变体，不把任意数字或相似前缀当作同一部电影。
+    """
+    def split(value):
+        """
+        保留主标题、序号与副标题边界。只识别末尾序号。
+        """
+        head, _, tail = unicodedata.normalize("NFKC", value).partition(":")
+        match = re.fullmatch(r"(.+?)(?:\s*)([1-9]\d?|VIII|VII|VI|IV|IX|III|II|V|X|I)", head.strip())
+        if not match:
+            return title(head), None, title(tail)
+        number = match[2]
+        romans = ("I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X")
+        return title(match[1]), int(number) if number.isdigit() else romans.index(number) + 1, title(tail)
+
+    base, number, subtitle = split(candidate)
+    root, order, suffix = split(reference)
+    if len(root) < 2 or base != root:
+        return False
+    if subtitle and subtitle == suffix:
+        return len(suffix) >= 2 and (number is not None or order is not None)
+    return number is not None and number == order and not subtitle
+
+
 def match_movie(row, info):
     """
     交叉核对实际文件、片名、上映年、时长和外部编号。
@@ -117,12 +142,22 @@ def match_movie(row, info):
     require(not re.search(r"(?i)(?:^|[^a-z])(?:sample|trailer|extras?|preview|featurette)(?:[^a-z]|$)|样片|预告|花絮", path),
             "路径含样片、预告或附加内容标记")
     names = {title(s) for s in (info.get("title"), info.get("original_title")) if isinstance(s, str) and s}
-    require(title(row["Name"]) in names and info.get("id") == int(provider(row)), "片名或电影编号与 TMDB 不符")
+    require(info.get("id") == int(provider(row)), "电影编号与 TMDB 不符")
     tags = re.findall(r"(?i)tmdb(?:id)?[\s:=-]+(\d+)", path)
     require(all(tag == provider(row) for tag in tags), "路径中的电影编号冲突")
     stem = re.split(rf"(?<!\d){year}(?!\d)", filename, maxsplit=1)
-    require((len(stem) == 2 and title(stem[0]) in names) or
-            (tags and any(title(filename).startswith(name) for name in names if name)), "文件名不能确认正片身份")
+    named = title(row["Name"]) in names
+    file_match = (len(stem) == 2 and title(stem[0]) in names) or (
+        tags and any(title(filename).startswith(name) for name in names))
+    if not (named and file_match):
+        # 近似片名需要额外的独立编号，随后仍由 Scan.film 校验系列成员表。
+        imdb = info.get("imdb_id")
+        require(info.get("belongs_to_collection") and re.fullmatch(r"tt[0-9]+", imdb or "")
+                and any(k.casefold() == "imdb" and v == imdb for k, v in row["ProviderIds"].items())
+                and len(stem) == 2, "别名缺少年份、系列或独立编号证据")
+        reference = info.get("title") or ""
+        require(named or series_alias(row["Name"], reference), "片名与 TMDB 不符")
+        require(file_match or series_alias(stem[0].rstrip(" ([.-_"), reference), "文件名不能确认正片身份")
     for key, value in row["ProviderIds"].items():
         if key.casefold() == "imdb":
             require(value and value == info.get("imdb_id"), "IMDb 编号冲突")

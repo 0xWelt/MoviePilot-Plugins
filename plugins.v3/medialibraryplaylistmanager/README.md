@@ -112,3 +112,5 @@ https://github.com/demigody/MoviePilot-Plugins
 
 - [项目主页](https://github.com/demigody/MoviePilot-Plugins)
 - [MoviePilot](https://github.com/jxxghp/MoviePilot)
+
+系列电影的显示名或文件名遇到罗马数字、序号省略、同副标题的不同排序或带序号的简称时，额外核对 IMDb 编号、文件年份与 TMDB 系列双向归属。未能确认身份时仍跳过。

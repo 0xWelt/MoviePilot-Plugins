@@ -602,3 +602,29 @@ def test_trial_blocks_creation_removal_and_empty_takeover(setup, members):
         with pytest.raises(UnsafeSeries):
             preview(plugin, trial=True, **args)
     assert not server.writes and not plugin._series.automatic
+
+
+@pytest.mark.parametrize("name,filename,reference", [
+    ("远航：迷途", "远航：迷途", "远航1：迷途"),
+    ("远航1：迷途", "远航：迷途", "远航1：迷途"),
+    ("远航Ⅱ", "远航2", "远航Ⅱ"),
+    ("远航5：边界", "远航5：边界", "远航2：边界"),
+    ("远航2", "远航2", "远航2：边界"),
+])
+def test_series_alias_needs_independent_evidence(setup, name, filename, reference):
+    """
+    序号、缺省副标题和发行顺序变体仍要独立编号、年份和双向系列证据。
+    """
+    plugin, server = setup
+    row = server.movies["2"]
+    row.update(Name=name, Path=f"{filename} (2020).mkv")
+    original = server.movie_detail
+    server.movie_detail = lambda n: original(n) if n != 12 else original(n) | dict(title=reference, imdb_id="tt012")
+    assert not preview(plugin)["changes"]
+    row["ProviderIds"]["Imdb"] = "tt012"
+    assert preview(plugin)["changes"]
+    row["Path"] = "远航7：另一个故事 (2020).mkv"
+    assert not preview(plugin)["changes"]
+    row["Path"] = f"{filename} (2020).mkv"
+    server.collection = lambda _: [dict(tmdb_id=11, media_type="movie")]
+    assert not preview(plugin)["changes"]
