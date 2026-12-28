@@ -193,6 +193,7 @@ class Scan:
         self.details, self.parts, self.movies = {}, {}, {}
         self.detail_reads = set()
         self.other_remotes = set()
+        self.calibration = None
         self.skipped = []
 
     def check(self):
@@ -467,6 +468,13 @@ class Scan:
             if binding:
                 require(not any(key not in group and number in self.parts[cid] for key, number in current.items()),
                         "系列归属与成员表冲突，不能移除")
+                if self.calibration == (cid, remote) and not binding["provider"] and before["provider"] == cid:
+                    require(before["name"] == binding["name"] == name
+                            and current == binding["members"] and current.keys() <= group.keys()
+                            and set(current.values()) == {movie["tmdb_id"] for movie in group.values()},
+                            "校准要求原合集名称、成员及电影编号完全相同")
+                    return dict(series=cid, name=name, action="adopt", calibration=True,
+                                before=before, after=current, add=[], remove=[])
                 require(all(before[k] == binding[k] for k in ("remote_id", "name", "created", "provider"))
                         and set(current) == set(binding["members"]), "合集身份或成员曾被手工修改")
             else:

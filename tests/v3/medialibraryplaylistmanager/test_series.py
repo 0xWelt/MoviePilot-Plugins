@@ -690,3 +690,54 @@ def test_disc_proof_rechecked_before_apply(setup, monkeypatch, ticks):
     with pytest.raises(UnsafeSeries):
         apply(plugin, result)
     assert not server.writes
+
+
+def test_calibrate_created_collection_only_after_exact_single_selection(setup):
+    """补全系列号及创建时间后，仅校准明确重选的同一组，保留其他历史。"""
+    plugin, server = setup
+    apply(plugin, preview(plugin, automatic=True))
+    old = plugin.get_data(STORE)
+    server.boxes["9"].update(DateCreated="2021-02-01", ProviderIds={"Tmdb": "91"})
+    assert not preview(plugin)["changes"]
+    assert not preview(plugin, adopt={"91": "9"})["changes"]
+    selected = dict(series_ids=["91"], adopt={"91": "9"})
+    assert not preview(plugin, **selected, automatic=True)["changes"]
+    result = preview(plugin, **selected)
+    change, = result["changes"]
+    assert change["calibration"] and not change["add"] and not change["remove"]
+    assert len(apply(plugin, result)["applied"]) == 1
+    current = plugin.get_data(STORE)
+    assert old["automatic"] == current["automatic"]
+    assert current["snapshots"][:-1] == old["snapshots"]
+    assert current["snapshots"][-1]["previous"] == next(iter(old["bindings"].values()))["91"]
+    assert preview(plugin)["changes"][0]["action"] == "unchanged"
+    assert len(server.writes) == 1
+
+
+@pytest.mark.parametrize("case", ["member", "rename", "other", "conflict", "lock", "date_only", "race"])
+def test_calibration_rejects_changed_server_evidence(setup, case):
+    """成员、名称、锁定或外部编号冲突不得借校准覆盖。"""
+    plugin, server = setup
+    apply(plugin, preview(plugin, automatic=True))
+    old = plugin.get_data(STORE)
+    server.boxes["9"].update(DateCreated="2021-02-01", ProviderIds={"Tmdb": "91"})
+    selected = dict(series_ids=["91"], adopt={"91": "9"})
+    if case == "member":
+        server.members["9"] = ["1", "3"]
+    elif case == "rename":
+        server.boxes["9"]["Name"] = "手工主题"
+    elif case == "other":
+        server.boxes["9"]["ProviderIds"] = {"Tmdb": "92"}
+    elif case == "conflict":
+        server.boxes["8"] = dict(server.boxes["9"], Id="8")
+    elif case == "lock":
+        server.boxes["9"]["LockData"] = True
+    elif case == "date_only":
+        server.boxes["9"]["ProviderIds"] = {}
+    else:
+        result = preview(plugin, **selected)
+        server.members["9"].append("4")
+        with pytest.raises(UnsafeSeries):
+            apply(plugin, result)
+    assert not preview(plugin, **selected)["changes"]
+    assert old == plugin.get_data(STORE) and len(server.writes) == 1

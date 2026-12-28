@@ -105,6 +105,16 @@ def apply_one(scan, state, change):
         require(remote in catalog and scan.snapshot(remote) == before, "合集已变化，已停止")
     record = dict(id=uuid4().hex, scope=scan.scope, series=cid, name=change["name"], before=before, target=change["after"],
                   selection={**scan.selection, "adopt": {}, "automatic": False})
+    if change.get("calibration"):
+        # 复用单组接管的成员预览。只在本地留可回退的绑定记录，不发远端写请求。
+        bindings = state["bindings"][scan.scope]
+        require(scan.calibration == (cid, remote) and before["members"] == change["after"]
+                and read_state(plugin) == state, "绑定已变化，请重新预览")
+        record.update(after=before, previous=bindings[cid], calibration=True)
+        bindings[cid] = {**before, "machine": fingerprint(scan.machine)}
+        state["snapshots"] = (state["snapshots"] + [record])[-100:]
+        save(plugin, state)
+        return record["id"]
     state["pending"] = record
     save(plugin, state)
     progress = []
@@ -219,6 +229,33 @@ def blocked_reason(selection, plan, state):
     return ""
 
 
+def calibration_target(scan, state):
+    """
+    单组显式重选已由本插件创建的同一实体，允许 Emby 补全系列号及修正创建时间。
+    """
+    selection = scan.selection
+    active = state["automatic"]
+    if (selection["automatic"] or selection.get("trial") or len(selection["series_ids"]) != 1
+            or not active or active["scope"] != scan.scope or active["connection"] != scan.connection):
+        return None
+    cid, = selection["series_ids"]
+    bindings = state["bindings"].get(scan.scope, {})
+    binding = bindings.get(cid)
+    if not binding or selection["adopt"] != {cid: binding["remote_id"]}:
+        return None
+    remote = binding["remote_id"]
+    if (binding["machine"] != fingerprint(scan.machine)
+            or any(k != cid and v["remote_id"] == remote for k, v in bindings.items())):
+        raise UnsafeSeries("服务器或绑定归属冲突")
+    for record in reversed(state["snapshots"]):
+        if record["scope"] == scan.scope and record["series"] == cid:
+            if (record.get("created_id") == remote and record["before"] is None
+                    and {**record["after"], "machine": binding["machine"]} == binding):
+                return cid, remote
+            break
+    return None
+
+
 class SeriesSync:
     """
     片单发布锁内的系列任务。预览仅在当前插件生命周期内有效。
@@ -283,6 +320,8 @@ class SeriesSync:
             scan.other_remotes = {b["remote_id"] for scope, group in state["bindings"].items()
                                   for b in group.values() if scope != scan.scope
                                   and b["machine"] == fingerprint(scan.machine)}
+            if not events:
+                scan.calibration = calibration_target(scan, state)
             plan = scan.plan(state["bindings"].get(scan.scope, {}), events)
             digest = fingerprint([selection, plan, state])
             if action == "preview":
