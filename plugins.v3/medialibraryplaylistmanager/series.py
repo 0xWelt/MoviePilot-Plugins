@@ -6,10 +6,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import struct
 import time
 import unicodedata
 from collections import defaultdict
 
+from .disc import feature
 from .emby import EmbyAPIError, EmbyClient
 
 
@@ -322,15 +324,34 @@ class Scan:
         require(number)
         row = self.movie_row(key, row)
         require(type(row.get("ProductionYear")) is int, "缺少有效上映年份")
-        require(type(row.get("RunTimeTicks")) is int, "缺少有效片长")
         if number not in self.details:
             self.details[number] = self.metadata(self.plugin._host.movie_detail, number)
         info = self.details[number]
+        clips = None
+        minutes = info.get("runtime")
+        ticks = row.get("RunTimeTicks")
+        path = row.get("Path")
+        if (isinstance(path, str) and type(minutes) is int and minutes >= 20
+                and (type(ticks) is not int or abs(ticks / 600_000_000 - minutes) > max(5, minutes * .15))
+                and (path.casefold().endswith(".iso") or row.get("Container") == "bluray" or "." not in path.rsplit("/", 1)[-1])):
+            require(unlocked(row) and info.get("belongs_to_collection") and info.get("imdb_id")
+                    and row["ProviderIds"].get("Imdb") == info["imdb_id"], "光盘身份无法确认")
+            folders = self.client._paged_raw("Library/VirtualFolders/Query", {})
+            roots = [root for folder in folders if str(folder.get("ItemId")) in self.selection["library_ids"]
+                     and folder.get("CollectionType") == "movies" for root in folder.get("Locations", [])
+                     if isinstance(root, str)]
+            try:
+                from app.schemas.types import SystemConfigKey
+                directories = self.plugin.systemconfig.get(SystemConfigKey.Directories) or []
+                clips = feature(path, roots, minutes, directories)
+            except (ValueError, OSError, AttributeError, RuntimeError, struct.error) as exc:
+                raise UnsafeSeries("无法确认唯一的本地光盘正片") from exc
+            row = dict(row, RunTimeTicks=round(sum(end - start for _, start, end in clips) * 10_000_000 / 45000))
         cid, name = match_movie(row, info)
         if cid:
             require(number in self.collection(cid), "电影详情与系列成员表不一致")
         return dict(tmdb_id=number, series=cid, name=name, proof=fingerprint(
-            [row["Path"], row["Name"], row["ProductionYear"], row["RunTimeTicks"], row["ProviderIds"]]))
+            [row["Path"], row["Name"], row["ProductionYear"], row["RunTimeTicks"], row["ProviderIds"], clips]))
 
     def inventory(self):
         """

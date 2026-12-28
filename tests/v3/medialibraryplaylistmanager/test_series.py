@@ -628,3 +628,65 @@ def test_series_alias_needs_independent_evidence(setup, name, filename, referenc
     row["Path"] = f"{filename} (2020).mkv"
     server.collection = lambda _: [dict(tmdb_id=11, media_type="movie")]
     assert not preview(plugin)["changes"]
+
+
+def _disc_list(clips):
+    """构造最小的合成播放列表，时间单位为秒。"""
+    import struct
+    payload = struct.pack(">HHH", 0, len(clips), 0)
+    for name, seconds in clips:
+        payload += struct.pack(">H5s4sH1xII12x", 32, name, b"M2TS", 0, 0, seconds * 45000)
+    return b"MPLS0200" + struct.pack(">I8xI", 20, len(payload)) + payload
+
+
+def test_disc_feature_requires_unique_track_and_real_stream(tmp_path):
+    """去掉重复片段、菜单和短片，等价列表可合并，不同剪辑不能猜测。"""
+    from app.plugins.medialibraryplaylistmanager.disc import feature
+    disc = tmp_path / "movies" / "光盘 (2020)"
+    playlists = disc / "BDMV/PLAYLIST"
+    streams = disc / "BDMV/STREAM"
+    playlists.mkdir(parents=True)
+    streams.mkdir()
+    (playlists / "00000.mpls").write_bytes(_disc_list([(b"00002", 60)] * 100))
+    (playlists / "00001.mpls").write_bytes(_disc_list([(b"00002", 30)]))
+    for idx in ("00002", "00003"):
+        (playlists / f"{idx}.mpls").write_bytes(_disc_list([(b"00001", 6000)]))
+    with pytest.raises(FileNotFoundError):
+        feature(disc, [tmp_path], 100)
+    with (streams / "00001.m2ts").open("wb") as stream:
+        stream.write((bytes(4) + b"\x47" + bytes(187)) * 4)
+        stream.truncate(400_000_000)
+    assert feature(disc, [tmp_path], 100) == (("00001", 0, 270000000),)
+    with pytest.raises(ValueError):
+        feature(disc, [tmp_path / "other"], 100)
+    outside = tmp_path / "sources"
+    outside.mkdir()
+    target = streams / "00001.m2ts"
+    target.rename(outside / target.name)
+    target.symlink_to(outside / target.name)
+    with pytest.raises(ValueError):
+        feature(disc, [disc.parent], 100)
+    assert feature(disc, [disc.parent], 100, [dict(library_path=disc.parent, download_path=outside)])
+    (playlists / "00004.mpls").write_bytes(_disc_list([(b"00003", 6100)]))
+    with pytest.raises(ValueError):
+        feature(disc, [tmp_path], 100)
+
+
+@pytest.mark.parametrize("ticks", [None, 180_000_000_000])
+def test_disc_proof_rechecked_before_apply(setup, monkeypatch, ticks):
+    """缺失或整盘时长偏差时复核剪辑链，变化后拒绝旧预览。"""
+    from app.plugins.medialibraryplaylistmanager import series
+    plugin, server = setup
+    row = server.movies["2"]
+    row.update(Path="/movies/影片12 (2020).iso", RunTimeTicks=ticks)
+    row["ProviderIds"]["Imdb"] = "tt012"
+    original = server.movie_detail
+    server.movie_detail = lambda n: original(n) | dict(imdb_id="tt012")
+    clips = [("00001", 0, 270000000)]
+    monkeypatch.setattr(series, "feature", lambda *_: tuple(clips))
+    result = preview(plugin)
+    assert result["changes"]
+    clips[0] = ("00002", 0, 270000000)
+    with pytest.raises(UnsafeSeries):
+        apply(plugin, result)
+    assert not server.writes

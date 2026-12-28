@@ -114,3 +114,5 @@ https://github.com/demigody/MoviePilot-Plugins
 - [MoviePilot](https://github.com/jxxghp/MoviePilot)
 
 系列电影的显示名或文件名遇到罗马数字、序号省略、同副标题的不同排序或带序号的简称时，额外核对 IMDb 编号、文件年份与 TMDB 系列双向归属。未能确认身份时仍跳过。
+
+本地蓝光目录或 ISO 缺少有效时长时，需与 Emby 选择的电影库同路径可读，ISO 还需要系统 libudfread.so.0。只读检查播放列表和片段头，拒绝重复菜单、短片和有多条不同候选的光盘；不会挂载或改写媒体。
