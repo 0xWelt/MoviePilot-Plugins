@@ -62,7 +62,7 @@ def set_global(client, previous, value):
         raise ValueError
 
 
-def apply_one(client, digest, limit):
+def apply_one(client, digest, limit, previous_manual=None):
     """只写一个确定存在的任务，并按原哈希读回。"""
     if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", digest):
         raise ValueError
@@ -75,7 +75,8 @@ def apply_one(client, digest, limit):
             raise ValueError
         return max(0, value)
 
-    if current() == limit:
+    original = current()
+    if original == limit or (previous_manual is not None and original not in (0, previous_manual)):
         return False
     client.torrents_set_upload_limit(torrent_hashes=digest, limit=limit or -1)
     if current() != limit:
@@ -106,7 +107,7 @@ def _belongs(trackers, sites, selected):
     return found
 
 
-def apply_batch(client, sites, selected, limit):
+def apply_batch(client, sites, selected, limit, previous_manual=None):
     """仅用户提交存量操作时列举所选实例，逐条确认归属与结果。"""
     changed = failed = 0
     # 宿主支持随列表返回 Tracker，旧版本缺少该字段时才逐条查询。
@@ -117,7 +118,7 @@ def apply_batch(client, sites, selected, limit):
             if trackers is None:
                 trackers = client.torrents_trackers(torrent_hash=digest)
             if _belongs(trackers, sites, selected):
-                changed += apply_one(client, digest, limit)
+                changed += apply_one(client, digest, limit, previous_manual)
         except Exception:
             failed += 1
     return changed, failed

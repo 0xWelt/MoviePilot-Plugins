@@ -178,6 +178,72 @@ def test_inline_trackers_avoid_unrelated_requests(setup_guard):
     one.torrents_set_upload_limit.assert_not_called()
 
 
+def test_suggestions_fill_only_blank(setup_guard, tmp_path, monkeypatch):
+    """更高、更低、手填不限都优先，清空再读最新规则，全局不联动。"""
+    import json
+    obj, one, two, site = setup_guard
+    monkeypatch.setattr(plugin, "settings", SimpleNamespace(CONFIG_PATH=tmp_path))
+    row = dict(kind="upload", scope="torrent", constraint="hard", verifiedAt=1,
+               validUntil=4102444800, unit="Mbps", value=12)
+    data = {"schemaVersion": 1, "identities": {"1": {"source": "moviepilot", "domain": "a.invalid"}},
+            "sites": {"1": [row]}}
+    rules = tmp_path / "site-rules.json"
+    rules.write_text(json.dumps(data))
+    config = {"enabled": True, "smart_mode": True, limits.site_key(site): ""}
+    obj.init_plugin(config)
+    model, keys, text = _form(obj)
+    assert "1464.84375 KiB/s" in text and model[keys["A · one"]] == ""
+    assert "智能站规" in text and "无单种建议" in text
+    assert "model.smart_mode" in text
+    assert "智能站规" in str(obj.get_page())
+    for manual, expected in [("", 1500000), ("2000", 2048000), ("0.5", 512), (0, 0), (None, 125000)]:
+        if manual == "2000":
+            row["value"] = 1
+            rules.write_text(json.dumps(data))
+        config[limits.site_key(site)] = manual
+        obj.init_plugin(config)
+        two.torrents_upload_limit.side_effect = [{"a" * 40: 7}, {"a" * 40: expected}]
+        obj.download_added(_event(site))
+        two.torrents_set_upload_limit.assert_called_with(torrent_hashes="a" * 40, limit=expected or -1)
+        assert obj._config[limits.site_key(site)] == manual
+    assert two.torrents_set_upload_limit.call_count == 5
+    one.transfer_set_upload_limit.assert_not_called()
+    two.transfer_set_upload_limit.assert_not_called()
+
+
+@pytest.mark.parametrize("change", [
+    {"scope": "site"}, {"scope": "account"}, {"when": {"client": "demo"}},
+    {"constraint": "advisory"}, {"validUntil": 1}, {"unit": "B/s", "value": 0.5},
+])
+def test_unusable_rule_does_not_write(setup_guard, change, tmp_path, monkeypatch):
+    """总限、条件、提示、过期和无法表示的值都不能派生单种值。"""
+    import json
+    obj, _, two, site = setup_guard
+    monkeypatch.setattr(plugin, "settings", SimpleNamespace(CONFIG_PATH=tmp_path))
+    row = dict(kind="upload", scope="torrent", constraint="hard", verifiedAt=1,
+               validUntil=4102444800, unit="Mbps", value=12)
+    row.update(change)
+    data = {"schemaVersion": 1, "identities": {"1": {"source": "moviepilot", "domain": "a.invalid"}},
+            "sites": {"1": [row]}}
+    (tmp_path / "site-rules.json").write_text(json.dumps(data))
+    obj.init_plugin({"enabled": True, "smart_mode": True})
+    obj.download_added(_event(site))
+    assert not two.mock_calls
+
+
+def test_switch_to_smart_preserves_custom_caps(setup_guard):
+    """从手填切换为智能时保留任务的独立上限。"""
+    _, one, _, site = setup_guard
+    one.torrents_info.return_value = [
+        {"hash": ch * 40, "trackers": [{"url": "https://a.invalid/"}]} for ch in "abc"
+    ]
+    one.torrents_upload_limit.side_effect = [
+        {"a" * 40: 512}, {"b" * 40: 0}, {"b" * 40: 2048}, {"c" * 40: 1024}, {"c" * 40: 2048},
+    ]
+    assert limits.apply_batch(one, [site], site, 2048, 1024) == (2, 0)
+    assert [c.kwargs["torrent_hashes"] for c in one.torrents_set_upload_limit.call_args_list] == ["b" * 40, "c" * 40]
+
+
 def test_preview_distinguishes_missing_from_unlimited(setup_guard):
     obj, one, two, site = setup_guard
     one.transfer_upload_limit.return_value = 0
