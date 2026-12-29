@@ -56,11 +56,9 @@ def _plugin():
     plugin._site_fail_counts = {}
     plugin._probe_reason = False
     plugin._api_bases = {}
-    plugin._skipverify = False
-    plugin._auto_start = False
+    plugin._manual_start = False
     plugin._auto_category = False
     plugin._categoryafterseed = None
-    plugin._reuse_save_path = True
     plugin._auto_downloader = None
     plugin._size = 0
     plugin._nopaths = None
@@ -357,8 +355,7 @@ def test_adopt_respects_all_labels_and_manual_start(reseed, labels, tags, skipve
     """部分标签命中或跳检后要求手动开始时，后续轮询也不得校验或启动。"""
     plugin, service = reseed.plugin, reseed.service
     plugin._labelsafterseed = labels
-    plugin._skipverify = skipverify
-    plugin._auto_start = False
+    plugin._manual_start = skipverify
     plugin._auto_rechecked = set()
     torrent = {"hash": SEED_HASH, "tags": tags, "state": "stoppedDL", "progress": 0}
     service.instance.get_torrents.return_value = ([torrent], False)
@@ -378,8 +375,7 @@ def test_adopt_accepts_all_labels_with_extra_site_tag(reseed, skipverify, auto_s
     """标签顺序、空格和额外站点标签不影响正常补登。"""
     plugin, service = reseed.plugin, reseed.service
     plugin._labelsafterseed = "已整理, 辅种"
-    plugin._skipverify = skipverify
-    plugin._auto_start = auto_start
+    plugin._manual_start = skipverify and not auto_start
     torrent = {"hash": SEED_HASH, "tags": "辅种, 站点A, 已整理", "state": "stoppedDL"}
     service.instance.get_torrents.return_value = ([torrent], False)
 
@@ -393,8 +389,7 @@ def test_transmission_adoption_ignores_qb_skipverify(reseed, tags, expected):
     """Transmission 同样要求完整标签，且不受仅限 qB 的跳检设置影响。"""
     plugin = reseed.plugin
     plugin._labelsafterseed = "已整理,辅种"
-    plugin._skipverify = True
-    plugin._auto_start = False
+    plugin._manual_start = True
     service = SimpleNamespace(type="transmission", name="TR")
     torrent = SimpleNamespace(hashString=SEED_HASH, labels=tags, percent_done=0)
 
@@ -434,7 +429,7 @@ def test_recheck_flag_is_reset_when_downloaders_unavailable(monkeypatch):
     calls = []
     monkeypatch.setattr(IYUUAutoSeed, "service_infos",
                         property(lambda self: calls.append(1) or None))
-    monkeypatch.setattr(IYUUAutoSeed, "auto_service_info", property(lambda self: None))
+    monkeypatch.setattr(iyuuautoseed, "DownloaderHelper", lambda: SimpleNamespace(get_service=lambda name: None))
 
     plugin.check_recheck()
     assert plugin._is_recheck_running is False
@@ -450,7 +445,7 @@ def test_recheck_falls_back_when_auto_downloader_missing(monkeypatch):
     plugin._recheck_torrents = {"QB2": [SEED_HASH]}
     fallback = SimpleNamespace(name="QB", type="qbittorrent", instance=Mock())
     checked = []
-    monkeypatch.setattr(IYUUAutoSeed, "auto_service_info", property(lambda self: None))
+    monkeypatch.setattr(iyuuautoseed, "DownloaderHelper", lambda: SimpleNamespace(get_service=lambda name: None))
     monkeypatch.setattr(IYUUAutoSeed, "service_infos",
                         property(lambda self: {"QB": fallback}))
     monkeypatch.setattr(plugin, "check_recheck_service", lambda service: checked.append(service.name))
@@ -1041,14 +1036,90 @@ def test_repacked_candidate_checked_before_add(reseed):
     assert reseed.plugin._skip_reasons["辅种文件清单不匹配"] == 1
 
 
-def test_reuse_disabled_does_not_query_source_files(reseed):
+def test_empty_source_manifest_skips_candidate(reseed):
     plugin, qb = reseed.plugin, reseed.service.instance
-    plugin._reuse_save_path = False
+    qb.get_files.return_value = []
     plugin.iyuu_helper.get_seed_info = Mock(return_value=(
         {"source": {"torrent": [reseed.seed]}}, "", 0))
     plugin._IYUUAutoSeed__precheck_sites = Mock()
     plugin._IYUUAutoSeed__save_history = Mock()
     plugin._IYUUAutoSeed__seed_torrents(
         [{"hash": "source", "save_path": "/data", "category": "tv"}], reseed.service, set())
-    qb.get_files.assert_not_called()
-    qb.add_torrent.assert_called_once()
+    qb.get_files.assert_called_once_with('source')
+    qb.add_torrent.assert_not_called()
+
+
+@pytest.mark.parametrize("labels", ["刷流", "刷流-一", "辅种", "归档,保种", "免处理"])
+def test_source_exclusions(reseed, monkeypatch, labels):
+    reseed.plugin._labelsafterseed = "归档, 保种"
+    reseed.plugin._nolabels = "排除, 免处理"
+    assert not _entered_hashes(reseed.plugin, reseed.service, [_completed(SEED_HASH, tags=labels)], monkeypatch)
+
+
+def test_site_route_checks_other_client_and_verifies_on_target(reseed, monkeypatch):
+    plugin = reseed.plugin
+    source, target = reseed.service, _qb_service()
+    target.name = "other"
+    target.instance.add_torrent.return_value = (True, [SEED_HASH])
+    services = {s.name: s for s in (source, target)}
+    for service in services.values():
+        service.instance.is_inactive.return_value = False
+        service.config = SimpleNamespace(name=service.name, type=service.type, enabled=True,
+                                         default=service is source, path_mapping=[])
+    helper = SimpleNamespace(get_configs=lambda: {k: v.config for k, v in services.items()},
+                             get_services=lambda name_filters: services,
+                             get_service=lambda name: services[name])
+    monkeypatch.setattr(iyuuautoseed, "DownloaderHelper", lambda: helper)
+    row = SimpleNamespace(id=6, is_active=True, downloader="other")
+    monkeypatch.setattr(iyuuautoseed, "SiteOper", lambda: SimpleNamespace(list_order_by_pri=lambda: [row]))
+    plugin._auto_downloader = source.name
+    route = plugin._IYUUAutoSeed__route
+
+    def submit():
+        return getattr(plugin, DOWNLOAD_TORRENT)(reseed.seed, source, "/data", None, route=route)
+
+    source.instance.get_torrents.return_value = ([{"hash": SEED_HASH, "state": "pausedDL"}], False)
+    assert not submit()
+    source.instance.get_torrents.return_value = ([], True)
+    assert not submit()
+    source.instance.get_torrents.return_value = ([], False)
+    row.downloader = "gone"
+    assert not submit()
+    reseed.torrent.download_torrent.assert_not_called()
+    row.downloader = target.name
+    assert submit()
+    source.instance.add_torrent.assert_not_called()
+    target.instance.recheck_torrents.assert_called_once_with(ids=[SEED_HASH])
+    args = target.instance.add_torrent.call_args.kwargs
+    assert args["download_dir"] == "/data" and args["is_paused"] and not args["is_skip_checking"]
+    assert plugin._recheck_torrents == {target.name: [SEED_HASH]}
+    target.instance.get_torrents.return_value = ([_completed(SEED_HASH, state="stoppedUP", amount_left=0)], False)
+    monkeypatch.setattr(IYUUAutoSeed, "service_infos", property(lambda _: {source.name: source}))
+    plugin.check_recheck()
+    target.instance.start_torrents.assert_called_once_with(ids=[SEED_HASH])
+    source.instance.start_torrents.assert_not_called()
+
+
+@pytest.mark.parametrize("result", [True, False, RuntimeError()])
+def test_missing_scan_source_disables_only_business(monkeypatch, result):
+    plugin = _plugin()
+    saved = Mock(side_effect=result if isinstance(result, Exception) else None, return_value=result)
+    plugin.update_config = saved
+    plugin._enabled = True
+    plugin._success_caches = {"old": {"tries": 1}}
+    config = {"enabled": True, "downloaders": ["old"], "onlyonce": True, "clearcache": True,
+              "success_caches": {"old": {"tries": 1}}, "site_request_limits": "7 3 10 30",
+              "future_field": ["preserved"]}
+    monkeypatch.setattr(iyuuautoseed, "DownloaderHelper", lambda: SimpleNamespace(
+        get_configs=lambda: {"new": SimpleNamespace(type="qbittorrent")}))
+    monkeypatch.setattr(iyuuautoseed, "BackgroundScheduler", lambda **kw: pytest.fail("不能启动调度"))
+    monkeypatch.setattr(iyuuautoseed, "IyuuHelper", lambda **kw: pytest.fail("不能初始化业务客户端"))
+    plugin.init_plugin(config)
+    saved.assert_called_once_with({**config, "enabled": False})
+    assert config["enabled"] is True
+    assert plugin._downloaders == ["old"]
+    assert plugin._success_caches == config["success_caches"]
+    assert not plugin._enabled and not plugin._onlyonce
+    assert not plugin.get_service() and not plugin.get_state()
+    assert plugin._request_rules["7"] == (3, 10, 30)
+    assert not plugin._config_loaded
