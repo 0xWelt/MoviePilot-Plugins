@@ -77,7 +77,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.57"
+    plugin_version = "2.58"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -145,6 +145,9 @@ class IYUUAutoSeed(_PluginBase):
     _round_lock = Lock()
     _site_request_limits = ""
     _request_rules = {}
+    _smart_fetch = False
+    _suggestion_text = ""
+    _suggestions = {}
     _site_budget = None
     # 未配置逐请求限频时沿用原有候选数上限
     _site_round_counts = {}
@@ -299,6 +302,17 @@ class IYUUAutoSeed(_PluginBase):
             self._request_rules = None
             logger.error(f"单站取种限频配置无效：{exc}，暂停取种，请修正配置")
 
+        self._smart_fetch = (config or {}).get("smart_fetch") is True
+        self._suggestion_text = (config or {}).get("site_request_suggestions") or ""
+        try:
+            self._suggestion_text = fetch_form.edited_limits(self._suggestion_text, config or {}, "suggest")
+            self._suggestions = parse_limits(self._suggestion_text)
+            if "*" in self._suggestions:
+                raise ValueError("站规建议须指定站点")
+        except ValueError as exc:
+            self._suggestions = None
+            logger.error(f"站规建议无效：{exc}，请修正配置")
+
         if self._source_unavailable:
             return
         self._error_caches = {}
@@ -308,7 +322,7 @@ class IYUUAutoSeed(_PluginBase):
 
         # 保留本插件其他版本写入的字段，不因保存运行期缓存丢失设置。
         self._saved_config = {k: v for k, v in (config or {}).items()
-                              if not re.fullmatch(r"fetch_(default|[0-9]+)_(interval|round|daily)", k)}
+                              if not re.fullmatch(r"(fetch|suggest)_(default|[0-9]+)_(interval|round|daily)", k)}
         # 读取配置
         if config:
             self._enabled = config.get("enabled")
@@ -508,7 +522,8 @@ class IYUUAutoSeed(_PluginBase):
                         + [{"title": f"{site.get('name')} ({site.get('id')})", "value": site.get("id")}
                            for site in customSites])
         limit_controls, limit_model = fetch_form.build_form(
-            site_options, self._request_rules, self._site_request_limits
+            site_options, self._request_rules, self._site_request_limits,
+            self._smart_fetch, self._suggestions, self._suggestion_text
         )
         return [
             {
@@ -939,6 +954,8 @@ class IYUUAutoSeed(_PluginBase):
             "auto_downloader": self._auto_downloader,
             "sites": self._sites,
             "site_request_limits": self._site_request_limits,
+            "smart_fetch": self._smart_fetch,
+            "site_request_suggestions": self._suggestion_text,
             "notify": self._notify,
             "nolabels": self._nolabels,
             "nopaths": self._nopaths,
@@ -1747,7 +1764,7 @@ class IYUUAutoSeed(_PluginBase):
         """
         所有下载器和批次共用同一轮的站点预算。
         """
-        if not self.iyuu_helper or self._request_rules is None:
+        if not self.iyuu_helper or self.__invalid_rules():
             return
         services = self.service_infos
         if not services:
@@ -2483,14 +2500,17 @@ class IYUUAutoSeed(_PluginBase):
         except Exception as err:
             logger.debug(f"{name} 移除临时标签失败：{err}")
 
+    def __invalid_rules(self):
+        return self._request_rules is None or (self._smart_fetch and self._suggestions is None)
+
     def __site_budget_status(self, site: dict, domain: str) -> tuple:
         """
         只检查额度，不预扣。返回目标站键、规则及只能使用本地缓存的原因。
         """
         key = site_key(site["id"]) if site.get("id") is not None else domain
-        if self._request_rules is None:
+        if self.__invalid_rules():
             return key, None, "单站取种限频配置无效"
-        limits = fetch_form.resolve(self._request_rules, key)
+        limits = fetch_form.resolve(self._request_rules, key, self._suggestions if self._smart_fetch else None)
         if limits:
             try:
                 if self._site_budget is None:
