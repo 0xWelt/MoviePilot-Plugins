@@ -28,7 +28,8 @@ from app.helper.torrent import TorrentHelper
 from app.log import logger
 from app.plugins import _PluginBase
 from app.plugins.iyuuautoseed.iyuu_helper import IyuuHelper
-from app.plugins.iyuuautoseed.routing import reuse_path, source_allowed, source_manifest, target_name
+from app.plugins.iyuuautoseed import fetch_form
+from app.plugins.iyuuautoseed.routing import reuse_path, site_key, source_allowed, source_manifest, target_name
 from app.plugins.iyuuautoseed.site_limit import LimitedTorrentHelper, SiteBudget, SiteLimitReached, parse_limits
 from app.schemas import NotificationType, ServiceInfo
 from app.schemas.types import EventType
@@ -76,7 +77,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.56"
+    plugin_version = "2.57"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -292,6 +293,7 @@ class IYUUAutoSeed(_PluginBase):
 
         self._site_request_limits = (config or {}).get("site_request_limits") or ""
         try:
+            self._site_request_limits = fetch_form.edited_limits(self._site_request_limits, config or {})
             self._request_rules = parse_limits(self._site_request_limits)
         except ValueError as exc:
             self._request_rules = None
@@ -305,7 +307,8 @@ class IYUUAutoSeed(_PluginBase):
         self._last_cache_save = 0.0
 
         # 保留本插件其他版本写入的字段，不因保存运行期缓存丢失设置。
-        self._saved_config = dict(config or {})
+        self._saved_config = {k: v for k, v in (config or {}).items()
+                              if not re.fullmatch(r"fetch_(default|[0-9]+)_(interval|round|daily)", k)}
         # 读取配置
         if config:
             self._enabled = config.get("enabled")
@@ -346,7 +349,11 @@ class IYUUAutoSeed(_PluginBase):
             # 过滤掉已删除的站点
             all_sites = [site.id for site in SiteOper().list_order_by_pri()] + [site.get("id") for site in
                                                                                 self.__custom_sites()]
-            self._sites = [site_id for site_id in all_sites if site_id in self._sites]
+            selected = {site_key(item) for item in self._sites}
+            self._sites = [item for item in all_sites if site_key(item) in selected]
+            if selected and not self._sites:
+                # 不能把全部失效的白名单重写为空（空表示全站）。
+                self._sites = list(config["sites"])
             self._config_loaded = True
             self.__update_config()
 
@@ -428,8 +435,8 @@ class IYUUAutoSeed(_PluginBase):
         helper = DownloaderHelper()
         configs = helper.get_configs()
         registered = SiteOper().list_order_by_pri()
-        if not any(str(row.id) == str(site.get("id")) for row in registered):
-            custom = [row for row in self.__custom_sites() if str(row.get("id")) == str(site.get("id"))]
+        if not any(site_key(row.id) == site_key(site.get("id")) for row in registered):
+            custom = [row for row in self.__custom_sites() if site_key(row.get("id")) == site_key(site.get("id"))]
             if len(custom) != 1:
                 return None
         name = target_name(site, registered, self._auto_downloader, configs)
@@ -500,6 +507,9 @@ class IYUUAutoSeed(_PluginBase):
                          for site in SiteOper().list_order_by_pri()]
                         + [{"title": f"{site.get('name')} ({site.get('id')})", "value": site.get("id")}
                            for site in customSites])
+        limit_controls, limit_model = fetch_form.build_form(
+            site_options, self._request_rules, self._site_request_limits
+        )
         return [
             {
                 'component': 'VForm',
@@ -739,20 +749,7 @@ class IYUUAutoSeed(_PluginBase):
                             {
                                 'component': 'VCol',
                                 'props': {'cols': 12},
-                                'content': [
-                                    {
-                                        'component': 'VTextarea',
-                                        'props': {
-                                            'model': 'site_request_limits',
-                                            'label': '单站取种限频',
-                                            'rows': 2,
-                                            'placeholder': '* 3 12 40',
-                                            'hint': '每行：站点ID或* 最小间隔秒数 每轮上限 滚动24小时上限。'
-                                                    '留空沿用原策略。达限跳过，规则错误暂停取种，详见 README。',
-                                            'persistent-hint': True
-                                        }
-                                    }
-                                ]
+                                'content': limit_controls
                             }
                         ]
                     },
@@ -914,7 +911,7 @@ class IYUUAutoSeed(_PluginBase):
             "downloaders": [],
             "auto_downloader": "",
             "sites": [],
-            "site_request_limits": "",
+            **limit_model,
             "nopaths": "",
             "nolabels": "",
             "labelsafterseed": "",
@@ -1648,7 +1645,7 @@ class IYUUAutoSeed(_PluginBase):
                     site_info.get("domain") or site_info.get("url"))
         if not site_info or not site_info.get("url"):
             return None, None
-        if self._sites and site_info.get("id") not in self._sites:
+        if self._sites and site_key(site_info.get("id")) not in {site_key(item) for item in self._sites}:
             return None, None
         return domain, site_info
 
@@ -2490,10 +2487,10 @@ class IYUUAutoSeed(_PluginBase):
         """
         只检查额度，不预扣。返回目标站键、规则及只能使用本地缓存的原因。
         """
-        key = str(site["id"]) if site.get("id") is not None else domain
+        key = site_key(site["id"]) if site.get("id") is not None else domain
         if self._request_rules is None:
             return key, None, "单站取种限频配置无效"
-        limits = self._request_rules.get(key, self._request_rules.get("*"))
+        limits = fetch_form.resolve(self._request_rules, key)
         if limits:
             try:
                 if self._site_budget is None:
@@ -2555,7 +2552,7 @@ class IYUUAutoSeed(_PluginBase):
         if not site_info or not site_info.get('url'):
             logger.debug(f"没有维护种子对应的站点：{site_url}")
             return False
-        if self._sites and site_info.get('id') not in self._sites:
+        if self._sites and site_key(site_info.get("id")) not in {site_key(item) for item in self._sites}:
             logger.info("当前站点不在选择的辅种站点范围，跳过 ...")
             return False
         # 跨轮熔断区间内不再请求，区间结束当轮放行一次探测
@@ -3381,8 +3378,8 @@ class IYUUAutoSeed(_PluginBase):
         meta = self.iyuu_helper.get_site_info(sid) or {}
         indexers = sites_helper.get_indexers() or []
         if self._sites:
-            selected = {str(site_id) for site_id in self._sites}
-            indexers = [site for site in indexers if str(site.get("id")) in selected]
+            selected = {site_key(site_id) for site_id in self._sites}
+            indexers = [site for site in indexers if site_key(site.get("id")) in selected]
         return self.__match_site_by_iyuu(meta, indexers)
 
     def __site_domains(self, site: dict) -> set:
@@ -3460,9 +3457,9 @@ class IYUUAutoSeed(_PluginBase):
         if not all_sites:
             return []
         indexers = SitesHelper().get_indexers() or []
-        selected = {str(site_id) for site_id in self._sites} if self._sites else None
+        selected = {site_key(site_id) for site_id in self._sites} if self._sites else None
         selected_sites = [site for site in indexers
-                          if not selected or str(site.get("id")) in selected]
+                          if not selected or site_key(site.get("id")) in selected]
         sids = []
         covered = set()
         for sid, meta in all_sites.items():
@@ -3471,9 +3468,9 @@ class IYUUAutoSeed(_PluginBase):
                 continue
             if sid not in sids:
                 sids.append(sid)
-            covered.add(str(site.get("id")))
+            covered.add(site_key(site.get("id")))
         for site in selected_sites:
-            site_id = str(site.get("id"))
+            site_id = site_key(site.get("id"))
             if site_id in covered:
                 continue
             matched = [sid for sid, meta in all_sites.items()
@@ -3483,7 +3480,7 @@ class IYUUAutoSeed(_PluginBase):
                     sids.append(matched[0])
                 covered.add(site_id)
         unmatched = [site.get("name") or site.get("domain")
-                     for site in selected_sites if str(site.get("id")) not in covered]
+                     for site in selected_sites if site_key(site.get("id")) not in covered]
         logger.debug(f"本次上报 IYUU 站点数：{len(sids)}/{len(selected_sites)}"
                      + (f"，未匹配 IYUU 站点：{'、'.join(str(name) for name in unmatched)}"
                         if unmatched else ""))
@@ -3501,7 +3498,7 @@ class IYUUAutoSeed(_PluginBase):
         if not isinstance(seed_list, dict) or not seed_list:
             return
         self._fallback_stats_logged = True
-        selected = {str(site_id) for site_id in self._sites} if self._sites else None
+        selected = {site_key(site_id) for site_id in self._sites} if self._sites else None
         counts: dict = {}
         raw_sids: dict = {}
         for seed_info in seed_list.values():
@@ -3526,7 +3523,7 @@ class IYUUAutoSeed(_PluginBase):
             site = self.__match_site_by_iyuu(meta, indexers, log_match=False)
             if not site:
                 unmatched[key] = count
-            elif selected and str(site.get("id")) not in selected:
+            elif selected and site_key(site.get("id")) not in selected:
                 unselected[key] = count
         logger.debug(
             f"回退全量后候选来自 {len(counts)} 个站点、{sum(counts.values())} 条，"
@@ -3933,7 +3930,7 @@ class IYUUAutoSeed(_PluginBase):
 
                 # 删除对应站点
                 if site_id:
-                    sites = [site for site in sites if str(site) != str(site_id)]
+                    sites = [site for site in sites if site_key(site) != site_key(site_id)]
                 else:
                     # 清空
                     sites = []

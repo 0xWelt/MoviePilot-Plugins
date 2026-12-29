@@ -2,7 +2,6 @@
 仅约束 IYUU 的种子下载请求，按目标站共享预算。
 """
 
-import re
 import sqlite3
 import time
 from contextlib import closing
@@ -13,34 +12,14 @@ from types import SimpleNamespace
 from typing import Optional
 
 from app.helper.torrent import TorrentHelper
+from app.plugins.iyuuautoseed.fetch_form import parse_limits as parse_limits
+from app.plugins.iyuuautoseed.routing import site_key
 
 
 class SiteLimitReached(Exception):
     """
     暂缓当前候选，不进入种子失败判定。
     """
-
-
-def parse_limits(text: str) -> dict:
-    """
-    每行依次为站点 ID（或 *）、最小间隔秒数、每轮上限、滚动 24 小时上限。
-    """
-    if not isinstance(text, str):
-        raise ValueError("应填写文本")
-    rules = {}
-    for number, line in enumerate(text.splitlines(), 1):
-        if not line.strip():
-            continue
-        match = re.fullmatch(r"\s*(\*|[0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s*", line)
-        if not match:
-            raise ValueError(f"第 {number} 行格式错误")
-        key, interval, per_round, daily = match.groups()
-        key = key if key == "*" else str(int(key))
-        limits = int(interval), int(per_round), int(daily)
-        if key in rules or limits[0] > 86400 or min(limits[1:]) < 1:
-            raise ValueError(f"第 {number} 行站点重复或数值越界")
-        rules[key] = limits
-    return rules
 
 
 class SiteBudget:
@@ -64,9 +43,10 @@ class SiteBudget:
         :param limits: 最小间隔、每轮上限、滚动 24 小时上限
         :param reserve: 仅在 HTTP 端口即将发送时记账
         """
+        key = site_key(key)
         interval, per_round, daily = limits
         with self._lock:
-            if self._counts.get(key, 0) >= per_round:
+            if per_round is not None and self._counts.get(key, 0) >= per_round:
                 raise SiteLimitReached("单站本轮取种上限")
             try:
                 with closing(sqlite3.connect(self.path, timeout=0.5)) as db, db:
@@ -76,13 +56,17 @@ class SiteBudget:
                     db.execute("CREATE INDEX IF NOT EXISTS by_site ON requests(site, sent)")
                     now = time.time()
                     cutoff = now - 86400
+                    # 旧版本可能用前导零写入，不改写历史，也不让多端切换绕开窗口。
+                    where = "site = ?"
+                    if key.isascii() and key.isdecimal():
+                        where = "site NOT GLOB '*[^0-9]*' AND ltrim(site, '0') = ltrim(?, '0')"
                     last, count = db.execute(
-                        "SELECT MAX(sent), COUNT(*) FROM requests WHERE site = ? AND sent > ?",
+                        f"SELECT MAX(sent), COUNT(*) FROM requests WHERE {where} AND sent > ?",
                         (key, cutoff)
                     ).fetchone()
-                    if count >= daily:
+                    if daily is not None and count >= daily:
                         raise SiteLimitReached("单站滚动 24 小时取种上限")
-                    if last is not None and now < last + interval:
+                    if interval is not None and last is not None and now < last + interval:
                         raise SiteLimitReached("单站取种间隔未到")
                     if reserve:
                         db.execute("DELETE FROM requests WHERE sent <= ?", (cutoff,))
