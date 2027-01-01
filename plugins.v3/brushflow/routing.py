@@ -184,7 +184,7 @@ class Router:
                     require(ref["owner"] == f"brushflow:{owner.id}" and ref["revision"] == row["binding_revision"])
                     require(all(ref["detail"].get(k) == v for k, v in
                                 dict(instance=instance, hash=key, size=row["size"], site=row["site"]).items()))
-                    require(ref["state"] in {"seeding", "checking"} and SLOT not in ref["keys"])
+                    require(ref["confirmed"] and ref["state"] in {"seeding", "checking"} and SLOT not in ref["keys"])
                     require(item["total_size"] == row["size"] and item["tags"].strip() == row["owner_tag"])
                     require(item["auto_tmm"] is False and not item["category"])
                     require(live_keys(item) <= ref["keys"] and item["save_path"] == row["bound_path"])
@@ -259,6 +259,7 @@ class Router:
                 self.ledger.transition(op, token, "reserved", "sending", owner=owner, revision=version[0])
                 sending = True
                 check()
+                since = int(time.time())
                 result = qb.add_torrent(content=content, download_dir=task.save_path,
                                         tag=[reservation["owner_tag"]], upload_limit=limit,
                                         download_limit=int(task.dl_speed * 1024) if task.dl_speed else None,
@@ -267,7 +268,20 @@ class Router:
                 check()
                 require(isinstance(result, tuple) and result[0] is True and
                         (not result[1] or result[1] == [key]))
-            self.ledger.transition(op, token, "sending", "checking", owner=owner, revision=version[0])
+                # 仍在原发布锁内。SDK 的受理与预写收据均不能代替唯一新增任务的回读。
+                live = inventory(latest)
+                require(ownership(reservation, live, key) == ("bound", task.instance_key))
+                item = live[task.instance_key][key]
+                require(item["tags"].strip() == reservation["owner_tag"]
+                        and since <= positive(item["added_on"]) <= int(time.time()))
+                require(not item["category"] and item["auto_tmm"] is False and item["save_path"] == task.save_path
+                        and item["total_size"] == size and not collision(live, keys, (task.instance_key, key), binding=binding))
+                files = qb.qbc.torrents_files(torrent_hash=key)
+                actual = resources(role["dataVolumeId"], role["containerRoot"], paths, missing=True) | live_keys(item)
+                evidence = self._evidence(item, files, detail, actual)
+                check()
+                self.ledger.transition(op, token, "sending", "checking", owner=owner, revision=version[0],
+                                       evidence=evidence)
             return key
         except Exception:
             if sending:
@@ -286,6 +300,17 @@ class Router:
                     self.ledger.release(op, token, dict(owner=owner, revision=version[0], unsent=True))
             raise Blocked("双端新增未确认") from None
 
+    @staticmethod
+    def _evidence(item, files, detail, keys):
+        require(all(positive(f["priority"]) for f in files))
+        require(item["state"] not in {"moving", "checkingUP", "checkingDL", "checkingResumeData"})
+        require(not item.get("download_path") or item["download_path"] == item["save_path"])
+        require(item["content_path"] == str(canonical(item["save_path"]) / Path(files[0]["name"]).parts[0]))
+        return dict(instance=detail["instance"], hash=detail["hash"], site=detail["site"],
+                    aliases=sorted(k[2] for k in live_keys(item)), added_on=item["added_on"], files=list(files),
+                    save_path=item["save_path"], state=item["state"], remaining=item["amount_left"],
+                    moving=False, rechecking=False, pending_write=item["progress"] != 1, keys=keys)
+
     def proof(self, task, key, row, context, *, preview=False, listings=None):
         """核验已知操作的实际实例、逐文件集合及跨端引用，不按名称补认。"""
         binding, _, _, services, live, check = context
@@ -299,7 +324,7 @@ class Router:
         require(item["save_path"] == str(base))
         content = canonical(item["content_path"])
         require(content.parent == base)
-        files = (listings[instance, key] if preview else
+        files = (listings[instance, key] if listings is not None else
                  services[instance].instance.qbc.torrents_files(torrent_hash=key))
         require(files and sum(positive(f["size"]) for f in files) == row["size"])
         paths = file_paths(base, [f["name"] for f in files])
@@ -318,6 +343,7 @@ class Router:
         own = [r for r in refs if r["op"] == row["op_id"]]
         require(len(own) == 1 and (len(refs) == 1 or (not preview and all(r["mode"] == "read" for r in refs))))
         ref = own[0]
+        require(ref["confirmed"] and ref["state"] in {"checking", "seeding"})
         require(ref["op"] == row["op_id"] and ref["owner"] == f"brushflow:{task.id}"
                 and ref["revision"] == row["binding_revision"]
                 and ref["detail"] == dict(action="add", instance=instance, hash=key, size=row["size"], site=row["site"],
@@ -336,7 +362,8 @@ class Router:
             elif preview or item["progress"] == 1:
                 raise Blocked("缺少实际文件")
         if preview:
-            require(ref["state"] == "seeding" and keys <= ref["keys"] and instance == task.instance_key)
+            require(ref["revision"] == binding["revision"] and ref["state"] == "seeding"
+                    and keys <= ref["keys"] and instance == task.instance_key)
         check()
         return item, keys, ref
 
@@ -353,18 +380,21 @@ class Router:
                 if state != "bound":
                     report["reason_counts"]["旧记录待确认" if state == "candidate" else "归属冻结"] += 1
                     continue
-                item, keys, ref = self.proof(task, key, row, context)
+                instance = row["instance_key"]
+                files = context[3][instance].instance.qbc.torrents_files(torrent_hash=key)
+                item, keys, ref = self.proof(task, key, row, context, listings={(instance, key): files})
                 token = app._current_task_data("receipt." + ref["op"])
-                # 只有 proof 已对账实际文件、选集、剩余量和稳定的做种状态，才允许转为共享读。
-                complete = item["progress"] == 1
-                receipt = self.ledger.reconcile(ref["op"], dict(
-                    owner=ref["owner"], revision=ref["revision"], token=token, verified=True,
-                    instance=row["instance_key"], hash=key, selection=ref["detail"]["selection"],
-                    complete=complete, remaining=item.get("amount_left"), moving=item["state"] == "moving",
-                    rechecking=item["state"].startswith("checking"), pending_write=not complete, keys=keys))
-                if receipt != token:
-                    app._save_current_task_data("receipt." + ref["op"], receipt)
-                    require(app._current_task_data("receipt." + ref["op"]) == receipt)
+                require(item["state"] not in {"stoppedDL", "pausedDL", "stoppedUP", "pausedUP"})
+                evidence = self._evidence(item, files, ref["detail"], keys)
+                evidence["receipt"] = token
+                receipt = self.ledger.resume(ref["op"], owner=ref["owner"], revision=context[1][0],
+                                             expected=[ref], evidence=evidence)
+                changed_revision = row["binding_revision"] != context[1][0]
+                row["binding_revision"] = context[1][0]
+                app._save_current_task_data("receipt." + ref["op"], receipt)
+                require(app._current_task_data("receipt." + ref["op"]) == receipt)
+                if changed_revision:
+                    app._save_current_task_data("torrents", records)
                 sample_upload(row, item.get("uploaded"), int(time.time()))
                 row.update({f: item.get(f) for f in ("progress", "uploaded", "downloaded", "ratio", "seeding_time")})
             context[-1]()

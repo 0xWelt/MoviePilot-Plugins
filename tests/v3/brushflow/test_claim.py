@@ -213,6 +213,7 @@ def test_recheck_is_bound_to_target_and_new_observation(tmp_path, change, monkey
     ledger, args = pending(tmp_path, action="recheck", mode="read")
     with authority(tmp_path):
         ledger.consume_submission(**args)
+        ledger.transition("op", args["token"], "sending", "checking", owner="owner", revision=7)
     now = time.time_ns()
     files = [dict(name="file", index=0, priority=1, size=4, progress=1.0)]
     proof = dict(args["detail"], owner="owner", revision=7, token=ledger.receipt(args["token"]),
@@ -261,7 +262,7 @@ def test_recheck_is_bound_to_target_and_new_observation(tmp_path, change, monkey
     else:
         with pytest.raises(Blocked):
             ledger.reconcile("op", proof)
-        assert ledger.inspect()[0]["state"] == "sending"
+        assert ledger.inspect()[0]["state"] == "checking"
 
 
 def test_target_metainfo():
@@ -324,10 +325,10 @@ def test_paused_continuation(tmp_path, action, change):
 
 @pytest.mark.parametrize("table,column", [
     ("seen", "digest"), ("instances", "volume"), ("operations", "token"),
-    ("resources", "value"), ("submissions", "mutation"),
+    ("resources", "value"), ("submissions", "mutation"), ("continuity", "confirmed"),
 ])
 @pytest.mark.parametrize("damage", ["table", "column"])
-def test_incomplete_v1_stays_unchanged(tmp_path, table, column, damage):
+def test_incomplete_v2_stays_unchanged(tmp_path, table, column, damage):
     """同一已打开账本的结构失效后，读、原生预占和已有提交均须拒绝。"""
     ledger, claim = pending(tmp_path)
     with sqlite3.connect(ledger.path) as db:
@@ -335,7 +336,7 @@ def test_incomplete_v1_stays_unchanged(tmp_path, table, column, damage):
             db.execute(f"DROP TABLE {table}")
         else:
             db.execute(f"ALTER TABLE {table} RENAME COLUMN {column} TO missing")
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
     before = ledger.path.read_bytes()
     with pytest.raises(Blocked):
         ledger.inspect()

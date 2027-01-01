@@ -82,6 +82,20 @@ def dual(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "DownloadChain", lambda: chain)
     monkeypatch.setattr(mod, "SubscribeOper", lambda: NS(list=lambda: []))
     monkeypatch.setattr(app, "_get_site_name", lambda _: "unit")
+    def accept(content, guard_claim, **kwargs):
+        ledger = app._router().ledger
+        ref, = [r for r in ledger.inspect() if r["op"] == guard_claim["op_id"]]
+        actual = {k for k in ref["keys"] if k[0] in {"path", "hash", "inode"}}
+        ledger.consume_submission(**guard_claim, mode="write", keys=actual, detail=ref["detail"])
+        client = services[1].instance.qbc
+        meta = Torrent.from_string(content)
+        client.torrents_info.return_value = [dict(hash=meta.info_hash, infohash_v1=meta.info_hash, infohash_v2="",
+            tags=kwargs["tag"][0], state="downloading", save_path=str(folder), content_path=str(folder / meta.name),
+            added_on=int(time.time()), category="", auto_tmm=False, progress=0, amount_left=16, total_size=16)]
+        client.torrents_files.return_value = [dict(index=n, name=f.name, size=f.length, progress=0, priority=1)
+                                             for n, f in enumerate(meta.files)]
+        return True, [meta.info_hash]
+    services[1].instance.add_torrent.side_effect = accept
     with app._task_scope(task.id):
         yield NS(app=app, task=task, home=home, folder=folder, data=data, binding=binding, helper=helper,
                  a=services[0].instance, b=services[1].instance, rows=rows, chain=chain,
@@ -96,7 +110,8 @@ def visible(d, *, complete=True):
     row = d.app._current_task_data("torrents")[d.key]
     path = d.folder / "test"
     path.write_bytes(b"x"*16)
-    item = dict(hash=d.key, tags=row["owner_tag"], state="stalledUP", infohash_v1=d.key, infohash_v2="",
+    item = dict(hash=d.key, tags=row["owner_tag"], state="stalledUP" if complete else "downloading",
+                added_on=(d.b.qbc.torrents_info.return_value or [{}])[0].get("added_on", int(time.time())), infohash_v1=d.key, infohash_v2="",
                 save_path=str(d.folder), content_path=str(path), auto_tmm=False, category="", total_size=16,
                 progress=1 if complete else .5, amount_left=0 if complete else 8, uploaded=30, upspeed=0, seeding_time=7,
                 completion_on=1, last_activity=1)
@@ -256,12 +271,8 @@ def test_uncertain_request_held(dual, failure):
     assert not send(d)
     d.b.add_torrent.assert_called_once()
     visible(d)
-    if failure == "changed":
-        assert check(d)["result"] == "reconciliation_blocked"
-        assert d.app._router().ledger.inspect()[0]["mode"] == "write"
-    else:
-        assert check(d)["result"] == "completed"
-        assert d.app._router().ledger.inspect()[0]["state"] == "seeding"
+    assert check(d)["result"] == "reconciliation_blocked"
+    assert d.app._router().ledger.inspect()[0]["state"] == state
 
 
 @pytest.mark.parametrize("mode", ["ordinary", "task", "global"])
@@ -447,7 +458,7 @@ def test_multifile_relative_set(dual):
     for f in ("a", "b"):
         (root / "season" / f).write_bytes(b"x"*8)
     item["content_path"] = str(root)
-    d.b.qbc.torrents_files.return_value = [{"name": f"folder/season/{f}", "size": 8, "progress": 1, "priority": 1} for f in ("a", "b")]
+    d.b.qbc.torrents_files.return_value = [{"index": n, "name": f"folder/season/{f}", "size": 8, "progress": 1, "priority": 1} for n, f in enumerate(("a", "b"))]
     assert check(d)["result"] == "completed"
     (root / "extra").touch()
     assert check(d)["result"] == "reconciliation_blocked"
