@@ -442,11 +442,12 @@
     "name": "IYUU自动辅种",
     "description": "基于IYUU官方Api实现自动辅种。",
     "labels": "做种,IYUU",
-    "version": "2.57",
+    "version": "2.58",
     "icon": "IYUU.png",
     "author": "jxxghp,CKun",
     "level": 2,
     "history": {
+      "v2.58": "独立维护分站取种建议，智能模式仅补空并展示逐项来源",
       "v2.57": "按站点逐项设置取种间隔、每轮和滚动日上限，统一多端站点计数键",
       "v2.56": "按目标站选择下载器，跨端查重并复用原文件，整种校验完成后做种",
       "v2.47": "站点配置无 passkey 时从本站域名下的 RSS 链接提取 passkey 拼装下载链接，非 download 形态的 passkey 模板不再只能走详情页",
