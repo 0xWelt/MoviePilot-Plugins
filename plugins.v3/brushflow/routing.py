@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from torrentool.api import Bencode, Torrent
 
-from .binding import (Blocked, authority, canonical, clients, load_binding, ownership,
+from .binding import (Blocked, authority, canonical, clients, host_path, load_binding, normalized, ownership,
                       positive, require, route, scope, text)
 from .preview import sample_upload
 from .resources import Ledger, aliases, intersects, resources
@@ -100,15 +100,18 @@ def inventory(services):
     return snapshots
 
 
-def collision(snapshots, keys, skip=None):
+def collision(snapshots, keys, skip=None, *, binding=None):
     """未参与共享库的在种也必须核对其整棵内容目录及所有哈希别名。"""
     for instance, rows in snapshots.items():
         for digest, item in rows.items():
             if (instance, digest) == skip:
                 continue
             path = item["content_path"]
+            if binding and binding.get("readViews"):
+                name, = [k for k, r in binding["roles"].items() if r["instanceKey"] == instance]
+                path = host_path(binding, name, path)
             if keys & live_keys(item) or any(
-                kind == "path" and intersects({(kind, volume, name)}, {(kind, volume, path.casefold())})
+                kind == "path" and intersects({(kind, volume, name)}, {(kind, volume, normalized(path))})
                 for kind, volume, name in keys
             ):
                 return True
@@ -206,7 +209,7 @@ class Router:
         with self.snapshot(task, expected=app._task_context.version, readonly=False, writing=True) as (binding, version, role, _, live, check):
             key, size, paths, keys, selection = candidate(role, task, torrent, content)
             scope(binding, role, paths, "write")
-            require(key not in records and not collision(live, keys))
+            require(key not in records and not collision(live, keys, binding=binding))
             self.audit(app, task, live, candidate_keys=keys)
         torrent.size = size
         op = uuid.uuid4().hex
@@ -220,7 +223,7 @@ class Router:
                 qb = current[task.instance_key].instance
                 require(candidate(role, task, torrent, content)[3] == keys)
                 scope(binding, role, paths, "write")
-                require(not collision(live, keys))
+                require(not collision(live, keys, binding=binding))
                 outstanding = self.audit(app, task, live, skip=op, candidate_keys=keys)
                 require(shutil.disk_usage(task.save_path).free >= size + outstanding)
                 require(records == app._current_task_data("torrents", {}))
@@ -244,7 +247,7 @@ class Router:
                 latest = clients(binding, self.rows(), self.services())
                 require(all(latest[k].instance is current[k].instance for k in current))
                 require(route(binding, task) == role and app._get_task_config() is task)
-                require(not collision(inventory(latest), keys))
+                require(not collision(inventory(latest), keys, binding=binding))
                 require(candidate(role, task, torrent, content)[3] == keys)
                 require(shutil.disk_usage(task.save_path).free >= size + outstanding)
                 require(app._evaluate_site_ratio_control(task)[0] and not app._strict_candidate(task, torrent))
@@ -307,7 +310,7 @@ class Router:
             require(type(item.get("amount_left")) is int and item["amount_left"] == 0)
             require(all(f["progress"] == 1 and positive(f["priority"]) for f in files))
             require(not any(os.path.lexists(p.with_name(p.name + ".!qB")) for p in paths))
-        require(not collision(live, keys, (instance, key)))
+        require(not collision(live, keys, (instance, key), binding=binding))
         refs = self.ledger.inspect(keys)
         own = [r for r in refs if r["op"] == row["op_id"]]
         require(len(own) == 1 and (len(refs) == 1 or (not preview and all(r["mode"] == "read" for r in refs))))
@@ -384,8 +387,15 @@ class Router:
                 paths = file_paths(base, [f["name"] for f in listing])
                 require(all(p.is_relative_to(root) for p in paths))
                 scope(binding, role, [root, *paths], "read")
-                require(not root.is_file() or paths == [root])
-                entries[pair] = dict(item)
+                # 权限在 qB 原路径判断。只有宿主查盘和引用交集使用原卷坐标。
+                physical = Path(host_path(binding, name, str(root)))
+                local = physical
+                for _ in root.relative_to(base).parts:
+                    local = local.parent
+                for path in paths:
+                    require(Path(host_path(binding, name, str(path))) == local / path.relative_to(base))
+                require(not physical.is_file() or paths == [root])
+                entries[pair] = dict(item, content_path=str(physical), save_path=str(local))
         return files, entries
 
     def preview(self, app, task, records, evidence, deficit, planner):

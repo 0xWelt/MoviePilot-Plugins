@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
-from .binding import authority, canonical, normalized, positive, require, scope, static_read, text
+from .binding import authority, canonical, host_path, normalized, positive, require, scope, static_read, text
 
 VERSION = 1
 PENDING = {"upgraded", "reserved", "sending", "unknown", "checking"}
@@ -77,6 +77,25 @@ def resources(volume, root, paths, hashes=(), *, missing=False, recursive=False)
             require(stat.S_ISREG(info.st_mode))
         result.add(("inode", volume, str(info.st_ino)))
     return result
+
+
+def access_keys(record, role, paths, hashes=(), *, missing=False, recursive=False):
+    """保留下载器访问路径，实体与祖先冲突沿用原卷及原路径键，宿主不挂视图。"""
+    client = record["roles"][role]
+    volume, root = client["dataVolumeId"], client["containerRoot"]
+    access = [canonical(str(p)) for p in paths]
+    actual = [Path(host_path(record, role, str(p))) for p in access]
+    keys = resources(volume, root, actual, hashes, missing=missing, recursive=recursive)
+    for request, original in zip(access, actual):
+        if request != original:
+            require(original.exists() and not original.is_symlink())
+            require(not os.path.lexists(original.with_name(original.name + ".!qB")))
+            keys.add(("path", volume, normalized(str(request))))
+    return keys
+
+
+def _name(binding, role):
+    return binding["backends"][role["backendProofRef"]]["role"]
 
 
 def intersects(left, right):
@@ -303,13 +322,15 @@ class Ledger:
                 if mode == "read":
                     static_read(binding, role, paths)
                     for path, (_, size) in zip(paths, detail["selection"]):
+                        path = Path(host_path(binding, _name(binding, role), str(path)))
                         require(path.is_file() and path.stat().st_size == size)
                         require(not os.path.lexists(path.with_name(path.name + ".!qB")))
                 volume = role["dataVolumeId"]
-                require(resources(volume, role["containerRoot"], paths, missing=mode != "read") <= actual)
+                physical = access_keys(binding, _name(binding, role), paths, missing=mode != "read")
+                require(physical <= actual)
                 for kind, vol, path in actual - hashes:
                     require(kind in {"inode", "path"} and vol == volume)
-                    if kind == "path":
+                    if kind == "path" and (kind, vol, path) not in physical:
                         require(any(normalized(str(p)) == path or normalized(str(p)).startswith(path + "/")
                                     for p in paths))
             require(db.execute("UPDATE submissions SET consumed_ns=?, generation=?, monotonic_ns=?, paused=? "
@@ -394,13 +415,14 @@ class Ledger:
                 require(str(Path(name)) == name and not Path(name).is_absolute() and positive(item["priority"])
                         and type(item["progress"]) in (int, float) and item["progress"] == 1)
                 path = canonical(str(base / name))
-                require(not os.path.lexists(path.with_name(path.name + ".!qB")))
+                real = Path(host_path(binding, _name(binding, role), str(path)))
+                require(not os.path.lexists(real.with_name(real.name + ".!qB")))
                 checked.append([str(path), positive(item["size"])])
             require(sorted(checked) == files and indices == set(range(len(files))))
-        expected = resources(role["dataVolumeId"], role["containerRoot"], paths)
+        expected = access_keys(binding, _name(binding, role), paths)
         require(expected <= keys)
         for path, (_, size) in zip(paths, files):
-            info = path.stat()
+            info = Path(host_path(binding, _name(binding, role), str(path))).stat()
             require(info.st_size == size and info.st_nlink == 1)
 
     def continue_paused(self, op_id, token, *, owner, revision, keys, detail, evidence,
@@ -461,7 +483,7 @@ class Ledger:
             paths += [p.with_name(p.name + ".!qB") for p in paths]
             scope(binding, role, paths, "write")
             held = {tuple(r) for r in db.execute("SELECT kind,volume,value FROM resources WHERE op=?", (op_id,))}
-            needed = resources(role["dataVolumeId"], role["containerRoot"], paths, missing=True)
+            needed = access_keys(binding, _name(binding, role), paths, missing=True)
             require(needed | aliases(prev["hash"]) <= keys)
             require({k for k in keys if k[0] != "inode"} <= held)
             require(all(r["op"] == op_id for r in self._active(db, held | keys)))
@@ -495,7 +517,7 @@ class Ledger:
                 if mode != "write":
                     require(detail["selection"] == previous["selection"] and detail["size"] == previous["size"])
                 if detail.get("action") not in {"stop", "detach"}:
-                    require(resources(role["dataVolumeId"], role["containerRoot"], paths, missing=True) <= keys)
+                    require(access_keys(binding, _name(binding, role), paths, missing=True) <= keys)
             held = {tuple(r) for r in db.execute("SELECT kind,volume,value FROM resources WHERE op=?", (op_id,))}
             for other in self._active(db, keys | held):
                 require(other["op"] == op_id or (mode == other["mode"] == "read"
