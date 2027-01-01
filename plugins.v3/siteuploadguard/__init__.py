@@ -6,10 +6,12 @@ from uuid import uuid4
 
 from app.db.oper.site import SiteOper
 from app.schemas.types import EventType
+from app.sdk.config import settings
 from app.sdk.events import Event, eventmanager
 from app.sdk.plugin.base import _PluginBase
 from app.sdk.services import DownloaderHelper, ServiceConfigHelper
 
+from .known import resolve
 from .limits import apply_batch, apply_one, as_bytes, as_kib, global_limit, set_global, site_key
 
 
@@ -109,9 +111,9 @@ class SiteUploadGuard(_PluginBase):
     """下载器全局限速由 qB 保持，单种限速只处理新建事件和本次指定的存量。"""
 
     plugin_name = "站点上传限速"
-    plugin_desc = "按下载器设置全局上传上限，按站点设置单种上限，支持手动批量应用。"
+    plugin_desc = "逐台设置全局上传上限，按站手填单种上限，智能模式仅补空白。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "2.0.2"
+    plugin_version = "2.1.2"
     plugin_author = "0xWelt"
     author_url = "https://github.com/0xWelt"
     plugin_config_prefix = "siteuploadguard_"
@@ -144,6 +146,7 @@ class SiteUploadGuard(_PluginBase):
                                     + ("已保留原配置" if restored else "原配置恢复未确认，请重新核对"))
                     return
             self._enabled = config.get("enabled") is True and config.get("mode", "new") == "new"
+            previous_config = getattr(self, "_config", {})
             self._config = {k: v for k, v in config.items() if not k.startswith("edit_")}
             if snapshot is None:
                 return
@@ -152,13 +155,13 @@ class SiteUploadGuard(_PluginBase):
             if not self.update_config(self._config):
                 self._result = "未确认保存，未操作下载器"
                 return
-            self._apply(config, snapshot)
+            self._apply(config, snapshot, previous_config)
 
-    def _limit(self, site):
-        """返回站点单种上限，空白不下发。"""
-        return as_bytes(_manual(self._config, site))
+    def _limit(self, site, sites):
+        """只在智能模式且手填为空时读取本地建议。"""
+        return resolve(_manual(self._config, site), self._config.get("smart_mode"), settings.CONFIG_PATH, site, sites)
 
-    def _apply(self, config, snapshot):
+    def _apply(self, config, snapshot, previous_config):
         """逐台处理明确变更，故障只影响当前实例。"""
         notes = []
         try:
@@ -186,11 +189,14 @@ class SiteUploadGuard(_PluginBase):
             try:
                 sites = _sites()
                 site, = [s for s in sites if site_key(s) == selected]
-                limit = self._limit(site)
+                limit = self._limit(site, sites)
                 if limit is None:
                     notes.append(f"{name}：未设单种上限，未应用")
                     continue
-                changed, failed = apply_batch(client, sites, site, limit)
+                # 手填切回自动的同一次保存，仅接管无限速和原站点手填值。
+                prior = as_bytes(_manual(previous_config, site))
+                switching = prior is not None and as_bytes(_manual(self._config, site)) is None
+                changed, failed = apply_batch(client, sites, site, limit, prior if switching else None)
                 notes.append(f"{name} · {site.name}：已修改 {changed}，未确认 {failed}")
             except Exception:
                 notes.append(f"{name}：批量操作未完成")
@@ -208,8 +214,9 @@ class SiteUploadGuard(_PluginBase):
             if type(sid) is not int or not data.get("downloader"):
                 return
             try:
-                site, = [s for s in _sites() if s.id == sid]
-                limit = self._limit(site)
+                sites = _sites()
+                site, = [s for s in sites if s.id == sid]
+                limit = self._limit(site, sites)
                 if limit is not None:
                     client = _clients()[1][data["downloader"]]
                     apply_one(client, data["hash"], limit)
@@ -228,8 +235,9 @@ class SiteUploadGuard(_PluginBase):
             default = next((c.name for c in configs if c.enabled and c.default), next(iter(enabled), None))
             token = "edit_" + uuid4().hex
             snapshot, globals_, batches, rules = [], [], [], []
-            model = {"enabled": False}
+            model = {"enabled": False, "smart_mode": False}
             switches = [_field("VSwitch", "enabled", "启用单种限速", **{"hide-details": True})]
+            switches.append(_field("VSwitch", "smart_mode", "智能模式", **{"hide-details": True}))
             fields = [_grid(switches)]
             if self._result != "尚未执行":
                 fields.append(_text("上次操作 · " + self._result))
@@ -260,14 +268,16 @@ class SiteUploadGuard(_PluginBase):
                                           items=options, clearable=True, density="compact",
                                           **{"hide-details": True}))
                 snapshot.append((c.name, field, current, client))
-            fields.append(_section("单种覆盖", "留空不下发。0 表示不限。未指定按实际下载器执行。"))
+            fields.append(_section("单种覆盖", "留空按站规，无建议不下发。0 表示不限。未指定按实际下载器执行。"))
             for site in sites:
                 key = site_key(site)
                 model[key] = _manual(self._config, site)
                 route = site.downloader or "未指定"
                 if site.downloader and site.downloader not in names:
                     route += "（不可用）"
-                blank = '"不下发"'
+                suggested = resolve(None, True, settings.CONFIG_PATH, site, sites)
+                automatic = f"智能站规 · {_display(suggested)}" if suggested else "无单种建议 · 不下发"
+                blank = f'model.smart_mode ? {json.dumps(automatic, ensure_ascii=False)} : "智能已关 · 不下发"'
                 value = f"model[{json.dumps(key)}]"
                 hint = ("{{ !model.enabled ? '单种已停用' : "
                         f"String({value} ?? '').trim() ? (Number({value}) === 0 ? '手填 · 不限' : '手填优先') : "
@@ -314,8 +324,9 @@ class SiteUploadGuard(_PluginBase):
                 single = "已停用"
                 if self._enabled:
                     try:
-                        limit = self._limit(site)
-                        single = "不下发" if limit is None else f"手填 · {_display(limit)}"
+                        limit = self._limit(site, sites)
+                        source = "手填" if as_bytes(_manual(self._config, site)) is not None else "智能站规"
+                        single = "不下发" if limit is None else f"{source} · {_display(limit)}"
                     except ValueError:
                         single = "输入无效"
                 cards.append(_section(f"{site.name} · {route}",
