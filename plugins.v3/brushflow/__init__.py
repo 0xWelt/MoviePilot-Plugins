@@ -36,12 +36,14 @@ from app.modules.transmission import Transmission
 from app.plugins import _PluginBase
 from app.scheduler import Scheduler
 from app.schemas import MediaType, NotificationType, ServiceInfo, TorrentInfo
-from app.schemas.types import EventType
+from app.schemas.types import EventType, SystemConfigKey
 from app.sdk.network import RequestUtils
 from app.sdk.utilities import StringUtils
 
 from .models import BrushFlowSettingsPayload, BrushTaskPayload, BrushTaskStatePayload, ReclaimPreview
 from .preview import plan_reclaim, sample_upload
+from .binding import require
+from .routing import Router, site_key
 
 
 TASK_CONFIG_FIELDS = (
@@ -144,6 +146,9 @@ class BrushTaskConfig:
         self.notify = bool(config.get("notify", True))
         self.site_id = int(config.get("site_id") or 0)
         self.downloader = str(config.get("downloader") or "").strip()
+        self.instance_key = config.get("instance_key")
+        if "instance_key" in config and not isinstance(self.instance_key, str):
+            self.instance_key = ""
         self.brush_interval = max(int(self._parse_number(config.get("brush_interval")) or 10), 1)
         self.check_interval = max(int(self._parse_number(config.get("check_interval")) or 5), 1)
         self.cron = self._clean_text(config.get("cron"))
@@ -218,6 +223,8 @@ class BrushTaskConfig:
         """返回可持久化和供前端编辑的任务配置"""
         data = {"id": self.id, "name": self.name}
         data.update({field: getattr(self, field) for field in TASK_CONFIG_FIELDS})
+        if self.instance_key is not None:
+            data["instance_key"] = self.instance_key
         return data
 
 
@@ -229,7 +236,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "站点刷流"
     plugin_desc = "自动托管多个站点刷流任务，并独立调度、统计与诊断。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.1.14"
+    plugin_version = "6.1.15"
     plugin_author = "jxxghp,InfinityPacer,Seed680"
     author_url = "https://github.com/InfinityPacer"
     plugin_config_prefix = "brushflow_"
@@ -302,7 +309,7 @@ class BrushFlow(_PluginBase):
         self._migrate_torrent_identity_data()
 
         # V5 为任务增加了唯一标签；启动时回收升级前已经失去任务配置的孤立标签。
-        if self._enabled:
+        if self._enabled and not self._dual_mode():
             try:
                 ThreadHelper().submit(self._cleanup_unused_task_tags)
             except Exception as err:
@@ -507,11 +514,24 @@ class BrushFlow(_PluginBase):
             for runtime in getattr(self, "_runtime", {}).values():
                 runtime.update({"state": "idle", "operation": None})
 
+    def _dual_mode(self):
+        """只有显式任务绑定启用双端保护。绑定文件是否存在不改变旧配置。"""
+        return any(getattr(task, "instance_key", None) is not None
+                   for task in getattr(self, "_task_configs", {}).values())
+
+    def _router(self):
+        return Router(settings.CONFIG_PATH / "dual-qb",
+                      lambda: self.systemconfig.get(SystemConfigKey.Downloaders),
+                      lambda: DownloaderHelper().iterate_module_instances())
+
     @property
     def service_info(self) -> Optional[ServiceInfo]:
         """获取当前任务绑定的下载器服务"""
         task = self._get_task_config()
         if not task or not task.downloader:
+            return None
+        if self._dual_mode():
+            # 双端仅由最终核验过的路由提交，禁止按名称查询或回落。
             return None
         service = DownloaderHelper().get_service(name=task.downloader)
         if not service:
@@ -552,6 +572,8 @@ class BrushFlow(_PluginBase):
     def create_task(self, payload: BrushTaskPayload) -> schemas.Response:
         """创建一个站点与下载器均独立的刷流任务"""
         task_data = payload.model_dump()
+        if task_data["instance_key"] is None:
+            task_data.pop("instance_key")
         task_data["id"] = uuid.uuid4().hex
         task = BrushTaskConfig(task_data)
         if not self._validate_task_reference(task):
@@ -585,6 +607,15 @@ class BrushFlow(_PluginBase):
         if self._is_task_busy(task_id):
             return schemas.Response(success=False, message="任务正在执行，请稍后再修改")
         task_data = payload.model_dump()
+        previous = self._task_configs[task_id]
+        if task_data["instance_key"] is None:
+            task_data.pop("instance_key")
+            if previous.instance_key is not None:
+                task_data["instance_key"] = previous.instance_key
+        if previous.instance_key is not None and task_data["instance_key"] == previous.instance_key and (
+            task_data["site_id"] != previous.site_id or task_data["downloader"] != previous.downloader
+        ) and "instance_key" not in payload.model_fields_set:
+            return schemas.Response(success=False, message="请显式确认实例绑定")
         task_data["id"] = task_id
         task = BrushTaskConfig(task_data)
         if not self._validate_task_reference(task):
@@ -596,6 +627,8 @@ class BrushFlow(_PluginBase):
 
     def delete_task(self, task_id: str) -> schemas.Response:
         """删除没有活跃种子的任务及其独立历史数据"""
+        if self._dual_mode():
+            return schemas.Response(success=False, message="双端引用须独立对账，保留记录")
         task = self._task_configs.get(task_id)
         if not task:
             return schemas.Response(success=False, message="刷流任务不存在")
@@ -677,6 +710,8 @@ class BrushFlow(_PluginBase):
             for used, limit in ((global_size, self._global_disksize), (local_size, task.disksize))
             if limit
         ])
+        if self._dual_mode():
+            return self._router().preview(self, task, records, payload.evidence, deficit, plan_reclaim)
         protected = self._preview_protected(task, live)
         return plan_reclaim(task, records, live, payload.evidence, deficit, int(time.time()),
                             protected=protected, get_files=self.downloader.get_files)
@@ -696,6 +731,8 @@ class BrushFlow(_PluginBase):
 
     def clear_task_data(self, task_id: str) -> schemas.Response:
         """清除单个任务的统计、历史与托管记录"""
+        if self._dual_mode():
+            return schemas.Response(success=False, message="双端引用须独立对账，保留记录")
         if task_id not in self._task_configs:
             return schemas.Response(success=False, message="刷流任务不存在")
         if self._is_task_busy(task_id):
@@ -835,6 +872,8 @@ class BrushFlow(_PluginBase):
         torrents: Optional[List[Any]] = None,
     ) -> None:
         """仅删除不再被任何 qBittorrent 种子使用的任务唯一标签"""
+        if self._dual_mode():
+            return
         if not task or not task.downloader:
             return
         try:
@@ -857,6 +896,8 @@ class BrushFlow(_PluginBase):
 
     def _cleanup_unused_task_tags(self) -> None:
         """扫描全部 qBittorrent 下载器，清理历史遗留的刷流唯一标签"""
+        if self._dual_mode():
+            return
         try:
             helper = DownloaderHelper()
             downloader_names = set(helper.get_configs().keys())
@@ -1382,7 +1423,12 @@ class BrushFlow(_PluginBase):
 
     def _run_brush(self, task: BrushTaskConfig, report: dict) -> None:
         """在已绑定任务上下文中执行刷流核心流程"""
-        if not self._validate_task_reference(task) or not self.downloader:
+        if self._dual_mode():
+            self._task_context.version = None
+            if not task.strict_admission or not task.instance_key:
+                report["result"] = "admission_stopped"
+                return
+        if not self._validate_task_reference(task) or (not self._dual_mode() and not self.downloader):
             report["result"] = "downloader_unavailable"
             return
         if not self._is_current_time_in_range(task):
@@ -1426,7 +1472,8 @@ class BrushFlow(_PluginBase):
             report=report,
             global_seeding_size=global_seeding_size,
         )
-        self._save_current_task_data("torrents", torrent_tasks)
+        if not self._dual_mode():
+            self._save_current_task_data("torrents", torrent_tasks)
         self._recalculate_statistics(task.id)
 
     def _load_all_torrent_tasks(self) -> Dict[str, dict]:
@@ -1434,7 +1481,10 @@ class BrushFlow(_PluginBase):
         rows: Dict[str, dict] = {}
         for task_id in self._task_configs:
             task_rows = self._get_task_data(task_id, "torrents") or {}
-            rows.update(task_rows)
+            if self._dual_mode():
+                rows.update({(task_id, key): row for key, row in task_rows.items()})
+            else:
+                rows.update(task_rows)
         return rows
 
     def _calculate_global_seeding_size(
@@ -1506,6 +1556,10 @@ class BrushFlow(_PluginBase):
                     report["result"] = "admission_stopped"
                     break
                 continue
+            if self._dual_mode():
+                # 待两端对账后再确认，不按临时标签轮询、清理或发送旧的仅名称事件。
+                report["result"] = "pending_reconciliation"
+                break
             torrent_task = self._torrent_to_task_record(torrent, site, task)
             if task.strict_admission:
                 torrent_task["strict_owned"] = True
@@ -1667,6 +1721,18 @@ class BrushFlow(_PluginBase):
         self, task: BrushTaskConfig, candidate_hash: Optional[str] = None, snapshot: Optional[dict] = None
     ) -> Optional[str]:
         """以全量快照核对原生容量记录。未回报、未接管或状态不可靠都停止新增。"""
+        if self._dual_mode():
+            try:
+                router = self._router()
+                router.verify_task(task)
+                expected = getattr(self._task_context, "version", None) if snapshot is None else None
+                with router.snapshot(task, expected=expected, readonly=snapshot is not None, writing=True) as (_, version, _, _, live, _):
+                    router.audit(self, task, live)
+                    if snapshot is None:
+                        self._task_context.version = version
+                return None
+            except Exception:
+                return "双端归属、策略或额度待核对"
         helper = DownloaderHelper()
         total = current = 0
         for name in {item.downloader for item in self._task_configs.values()}:
@@ -1860,6 +1926,12 @@ class BrushFlow(_PluginBase):
 
     def _run_check(self, task: BrushTaskConfig, report: dict) -> None:
         """在已绑定任务上下文中执行刷流种子检查"""
+        if self._dual_mode():
+            try:
+                self._router().reconcile(self, task, report)
+            except Exception:
+                report.update(result="reconciliation_blocked", deleted_count=0)
+            return
         if not self._validate_task_reference(task) or not self.downloader:
             report["result"] = "downloader_unavailable"
             return
@@ -1956,6 +2028,8 @@ class BrushFlow(_PluginBase):
         live_tags: Dict[str, Set[str]],
     ) -> None:
         """按任务唯一标签同步 qBittorrent 中的纳管和移除状态"""
+        if self._dual_mode():
+            return
         task = self._get_task_config()
         if not task or not DownloaderHelper().is_downloader("qbittorrent", service=self.service_info):
             return
@@ -2466,7 +2540,7 @@ class BrushFlow(_PluginBase):
 
     def _run_global_dynamic_delete(self) -> int:
         """串行执行跨任务、跨下载器的全局动态删种并返回成功删除数"""
-        if not self._global_dynamic_delete_enabled():
+        if self._dual_mode() or not self._global_dynamic_delete_enabled():
             return 0
         global_lock = getattr(self, "_global_delete_lock", None)
         if global_lock is None:
@@ -2910,6 +2984,8 @@ class BrushFlow(_PluginBase):
     def __download(self, torrent: TorrentInfo, records: Optional[Dict[str, dict]] = None) -> Optional[str]:
         """按当前任务配置向 qBittorrent 或 Transmission 添加种子"""
         task = self._get_task_config()
+        if self._dual_mode() and (not task or not task.strict_admission or not task.instance_key):
+            return None
         if not task or not torrent.enclosure:
             logger.error(f"获取种子下载链接失败：{torrent.title}")
             return None
@@ -2917,6 +2993,17 @@ class BrushFlow(_PluginBase):
             records is None or self._strict_candidate(task, torrent) or self._strict_inventory(task)
         ):
             return None
+        if self._dual_mode():
+            try:
+                # 同站不同详情链接也应在取种前按编号识别。
+                target = site_key(task.site_id, torrent.page_url)
+                for item in self._task_configs.values():
+                    for bucket in ("torrents", "archived", "unmanaged"):
+                        rows = self._get_task_data(item.id, bucket) or {}
+                        if any(site_key(int(r["site"]), r.get("page_url")) == target for r in rows.values()):
+                            return None
+            except Exception:
+                return None
         up_speed = int(task.up_speed) if task.up_speed else None
         down_speed = int(task.dl_speed) if task.dl_speed else None
         torrent_content: Union[str, bytes] = torrent.enclosure
@@ -2950,6 +3037,17 @@ class BrushFlow(_PluginBase):
             torrent_content, _, _ = DownloadChain().download_torrent(download_torrent)
             if not torrent_content:
                 logger.error(f"刷流任务 [{task.name}] 获取有效种子文件失败：{torrent.title}")
+                return None
+        if self._dual_mode():
+            def validate():
+                require(self._evaluate_site_ratio_control(task)[0])
+                require(self.__evaluate_conditions_for_brush(torrent, self._load_all_torrent_tasks())[0])
+                require(self.__evaluate_size_condition_for_brush(
+                    self.__calculate_seeding_torrents_size(records), torrent.size)[0])
+                require(self.__filter_torrents_contains_subscribe([torrent], self.__get_subscribe_titles()))
+            try:
+                return self._router().add(self, task, torrent, records, torrent_content, validate)
+            except Exception:
                 return None
         downloader = self.downloader
         service = self.service_info
