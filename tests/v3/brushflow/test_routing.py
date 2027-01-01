@@ -1,5 +1,6 @@
 """显式双端的端到端桩测试。使用合成的元数据、双进程共享库和临时目录。"""
 import copy
+import inspect
 import os
 import threading
 import time
@@ -52,7 +53,9 @@ def dual(tmp_path, monkeypatch):
     helper.iterate_module_instances.return_value = services
     for service in services:
         service.instance.qbc.torrents_info.return_value = []
+        service.instance.supports_guard_claim = lambda: True
         service.instance.add_torrent = Mock(return_value=(True, []))
+        service.instance.add_torrent.__signature__ = inspect.signature(lambda *, guard_claim, **kwargs: None)
         service.instance.delete_torrents = Mock()
     monkeypatch.setattr(mod, "DownloaderHelper", lambda: helper)
     monkeypatch.setattr(mod, "settings", NS(CONFIG_PATH=tmp_path.resolve(), PROXY=None))

@@ -30,7 +30,8 @@ def sample(root):
         data["roles"][name] = role
         proof = {key: role[key] for key in ("instanceKey", "endpointRef", "configVolumeId",
                                            "dataVolumeId", "containerRoot")}
-        data["backends"][role["backendProofRef"]] = dict(proof, role=name)
+        data["backends"][role["backendProofRef"]] = dict(proof, role=name, deploymentRef=f"unit-{i}",
+            mountEvidence=[dict(root=root, readOnly=False)])
         data["scopes"].append(dict(backendProofRef=role["backendProofRef"], root=root,
                                    mode="coordinated", ops=["read", "write"]))
         client = Mock(host=host, port=8888)
@@ -179,7 +180,17 @@ def test_v1_wire_bytes(tmp_path, monkeypatch):
     (tmp_path / "binding.json").write_bytes(raw)
     watermark = tmp_path / "watermark.json"
     watermark.write_bytes(mark)
-    with b.authority(tmp_path, 42) as (record, recheck):
+    # 旧向量没有独立部署见证，不能授权实际操作。
+    with pytest.raises(b.Blocked):
+        with b.authority(tmp_path, 42):
+            pytest.fail("旧向量不能放行")
+    raw = b'{"schemaVersion":1,"revision":43,"validFrom":1900000000,"expiresAt":1900003600,"revoked":false,"verified":true,"routingEnabled":true,"roles":{"primary":{"instanceKey":"test-a","lookupName":"Test-A","endpointRef":"d1ff02cd6c2a8574a9e55a49e54aaa7a88e1bf078f88ac9cc7797793e6678dea","configVolumeId":"cfg-a","dataVolumeId":"test-nas","containerRoot":"/data","hostProjectionRef":"0f18be1706db1872958bd8a7719893f40309be3163ea8653481ad50dffe2f688","backendProofRef":"proof-a","pathMap":[{"hostRoot":"/data","clientRoot":"/data"}],"siteIds":[101],"uploadLimitBps":0,"includeUtp":true,"verified":true,"limitRevision":42},"dedicated":{"instanceKey":"test-b","lookupName":"Test-B","endpointRef":"ee014a19f715b963fd2acad46a0f767ab5912eadb6235d39a5ca66cf50e52933","configVolumeId":"cfg-b","dataVolumeId":"test-nas","containerRoot":"/data","hostProjectionRef":"9db2d982013c925c1e5ba537be3a11355118f928ae8740f1aa41c67be977afc2","backendProofRef":"proof-b","pathMap":[{"hostRoot":"/data","clientRoot":"/data"}],"siteIds":[202],"uploadLimitBps":20971520,"includeUtp":true,"verified":true,"limitRevision":42}},"backends":{"proof-a":{"role":"primary","instanceKey":"test-a","endpointRef":"d1ff02cd6c2a8574a9e55a49e54aaa7a88e1bf078f88ac9cc7797793e6678dea","configVolumeId":"cfg-a","dataVolumeId":"test-nas","containerRoot":"/data","deploymentRef":"0be929ecdf557350ace38996a36de9bf5f22d1542827ab2038f0ea39bff46410","mountEvidence":[{"root":"/data","readOnly":false}]},"proof-b":{"role":"dedicated","instanceKey":"test-b","endpointRef":"ee014a19f715b963fd2acad46a0f767ab5912eadb6235d39a5ca66cf50e52933","configVolumeId":"cfg-b","dataVolumeId":"test-nas","containerRoot":"/data","deploymentRef":"7c8295a84fad4a757fd15d846e86837a7d4b4ffa4c0a7f5f1fa5e81d28196615","mountEvidence":[{"root":"/data","readOnly":true},{"root":"/data/b","readOnly":false}]}},"scopes":[{"backendProofRef":"proof-a","root":"/data/shared","mode":"coordinated","ops":["read"]},{"backendProofRef":"proof-a","root":"/data/a","mode":"exclusive","ops":["read","write"]},{"backendProofRef":"proof-b","root":"/data/shared","mode":"coordinated","ops":["read"]},{"backendProofRef":"proof-b","root":"/data/b","mode":"exclusive","ops":["read","write"]}]}'
+    mark = b'{"revision":43,"bindingSha256":"8f297d929aacd6202489150aa55bbdd47ac8251551b49a4aa9dea632903c5318"}'
+    assert len(raw) == 2193
+    (tmp_path / "binding.json").write_bytes(raw)
+    watermark.write_bytes(mark)
+    b.DEPLOYMENTS.write_bytes(b'{"proof-a":"0be929ecdf557350ace38996a36de9bf5f22d1542827ab2038f0ea39bff46410","proof-b":"7c8295a84fad4a757fd15d846e86837a7d4b4ffa4c0a7f5f1fa5e81d28196615"}')
+    with b.authority(tmp_path, 43) as (record, recheck):
         for name, suffix in zip(("primary", "dedicated"), "ab"):
             role = record["roles"][name]
             assert role["endpointRef"] == b.endpoint_ref(b.endpoint(f"https://qb-{suffix}.example.invalid"))
@@ -190,7 +201,7 @@ def test_v1_wire_bytes(tmp_path, monkeypatch):
         recheck()
     for invalid in (mark.replace(b"bindingSha256", b"sha256"),
                     mark[:-1] + b',"sha256":' + mark.split(b'"bindingSha256":')[1],
-                    mark.replace(b"42", b"43", 1)):
+                    mark.replace(b"43", b"44", 1)):
         watermark.write_bytes(invalid)
         with pytest.raises(b.Blocked):
             with b.authority(tmp_path):

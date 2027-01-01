@@ -1,18 +1,37 @@
 """跨进程文件引用协议 v1。仅使用本地 SQLite，发布锁和数据库写事务不嵌套。"""
+import hashlib
 import json
 import os
 import re
 import secrets
 import sqlite3
 import stat
+import time
+import threading
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
-from .binding import authority, canonical, normalized, positive, require, text
+from .binding import authority, canonical, normalized, positive, require, scope, static_read, text
 
 VERSION = 1
 PENDING = {"upgraded", "reserved", "sending", "unknown", "checking"}
 ACTIVE = PENDING | {"seeding"}
+
+
+def _process_generation():
+    """只在当前进程内关联验块观察，两份同源模块共享，重启不继承。"""
+    root = threading.main_thread()
+    generation = vars(root).setdefault("_mp_check_generation_v1", secrets.token_hex(16))
+    return f"{os.getpid()}:{generation}"
+
+
+def target_pieces(pieces, total_size, piece_size):
+    """目标 v1 实包 info 字段，不从来源文件或已下载字节数推断片数。"""
+    require(isinstance(pieces, bytes) and pieces and len(pieces) % 20 == 0)
+    count = len(pieces) // 20
+    require((positive(total_size) + positive(piece_size) - 1) // piece_size == count)
+    return count
 
 
 def aliases(*values):
@@ -86,6 +105,26 @@ def _keys(keys):
     return result
 
 
+# 早期同版本库没有提交记录，不能只凭 user_version 放行。按位置写入的列序也必须匹配。
+_COLUMNS = {
+    "seen": "singleton revision digest",
+    "instances": "key role volume",
+    "operations": "op owner token revision mode state detail",
+    "submissions": "op proof target consumed_ns generation monotonic_ns paused projection mutation",
+    "resources": "kind volume value op",
+}
+
+
+def _require_schema(db):
+    """在每次读写的同一事务中核验，不修复、不迁移、不缓存。"""
+    require(db.execute("PRAGMA user_version").fetchone()[0] == VERSION)
+    tables = {row[0] for row in db.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
+    require(_COLUMNS.keys() <= tables)
+    for table, columns in _COLUMNS.items():
+        actual = [row[1] for row in db.execute(f"PRAGMA main.table_info({table})")]
+        require(actual == columns.split())
+
+
 class Ledger:
     """操作号不复用；未知、崩溃及在种引用永不因超时自动解锁。"""
 
@@ -112,6 +151,12 @@ class Ledger:
                     revision INTEGER NOT NULL, mode TEXT NOT NULL, state TEXT NOT NULL,
                     detail TEXT NOT NULL
                 );
+                CREATE TABLE submissions (
+                    op TEXT NOT NULL, proof TEXT NOT NULL, target INTEGER, consumed_ns INTEGER,
+                    generation TEXT, monotonic_ns INTEGER, paused INTEGER,
+                    projection TEXT, mutation TEXT, PRIMARY KEY (op, proof),
+                    FOREIGN KEY(op) REFERENCES operations(op)
+                );
                 CREATE TABLE resources (
                     kind TEXT NOT NULL, volume TEXT NOT NULL, value TEXT NOT NULL, op TEXT NOT NULL,
                     PRIMARY KEY (kind, volume, value, op), FOREIGN KEY(op) REFERENCES operations(op)
@@ -132,7 +177,7 @@ class Ledger:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            require(db.execute("PRAGMA user_version").fetchone()[0] == VERSION)
+            _require_schema(db)
             yield db
             require(os.path.samestat(self.identity, self.path.lstat()))
             db.commit()
@@ -140,12 +185,12 @@ class Ledger:
             db.close()
 
     @contextmanager
-    def _write(self, revision):
+    def _write(self, revision, *, held=False):
         """所有变更在当前发布版本下提交。旧进程不能靠缓存的 seen 或令牌继续写。"""
         with self._transaction() as db:
             last = db.execute("SELECT revision,digest FROM seen WHERE singleton=1").fetchone()
             require(last and last[0] == positive(revision))
-        with authority(self.path.parent, revision, tuple(last)) as (binding, recheck):
+        with authority(self.path.parent, revision, tuple(last), held=held) as (binding, recheck):
             with self._transaction(True) as db:
                 current = db.execute("SELECT revision,digest FROM seen WHERE singleton=1").fetchone()
                 require(current and tuple(current) == tuple(last))
@@ -195,7 +240,91 @@ class Ledger:
         with self._transaction() as db:
             return self._active(db, None if keys is None else _keys(keys))
 
-    def reserve(self, op_id, owner, revision, keys, mode, *, detail=None, read_only=False):
+    @staticmethod
+    def receipt(token):
+        """只可对账的单向收据，不能作为新的提交或升级凭据。"""
+        require(type(token) is str and re.fullmatch("[0-9a-f]{48}", token))
+        return "receipt:" + hashlib.sha256(token.encode()).hexdigest()
+
+    @classmethod
+    def _proof(cls, token, *, reconcile=False):
+        if not (reconcile and type(token) is str and re.fullmatch("receipt:[0-9a-f]{64}", token)):
+            token = cls.receipt(token)
+        return "proof:" + hashlib.sha256(token.encode()).hexdigest()
+
+    def consume_submission(self, op_id, token, *, owner, revision, mode, keys, detail,
+                           paused=False, file_ids=(), priority=None):
+        """实际执行端在调用方的共享锁内消费一次。验证失败不改变状态，不占用第二份资源。"""
+        proof = self._proof(token)
+        with self._write(revision, held=True) as (db, binding):
+            row = db.execute("SELECT * FROM operations WHERE op=?", (text(op_id),)).fetchone()
+            require(row and row["state"] == "sending" and row["owner"] == text(owner)
+                    and row["revision"] == revision and row["mode"] == mode and row["token"] == proof)
+            saved = json.loads(row["detail"])
+            require(set(detail) == set(saved) == {"action", "instance", "hash", "site", "size", "selection"})
+            action = detail["action"]
+            allowed = {"add": {"read", "write"}, "start": {"read", "write"},
+                       "force_start": {"read", "write"}, "selection": {"write"}, "recheck": {"write", "read"},
+                       "stop": {"read"}, "detach": {"read"}, "delete": {"delete"}}
+            require(mode in allowed.get(action, set()) and type(paused) is bool)
+            require(not paused or action == "add")
+            if action == "add" and mode == "read":
+                require(paused)
+            attempt = db.execute("SELECT mutation FROM submissions WHERE op=? AND proof=?", (op_id, proof)).fetchone()
+            require(attempt)
+            if action == "selection":
+                require(type(priority) is int and priority in (0, 1, 6, 7))
+                require(file_ids and all(type(i) is int and i >= 0 for i in file_ids)
+                        and len(set(file_ids)) == len(file_ids))
+                if attempt["mutation"]:
+                    require(json.loads(attempt["mutation"]) == [sorted(file_ids), priority])
+            else:
+                require(not file_ids and priority is None)
+            require(positive(saved["site"]) == positive(detail["site"]))
+            require(all(detail[k] == saved[k] for k in ("action", "instance", "hash")))
+            role = next(r for r in binding["roles"].values() if r["instanceKey"] == detail["instance"])
+            require(positive(detail["site"]) in role["siteIds"])
+            actual = _keys(keys)
+            reserved = {tuple(r) for r in db.execute("SELECT kind,volume,value FROM resources WHERE op=?", (op_id,))}
+            hashes = {key for key in reserved if key[0] == "hash"}
+            require(aliases(detail["hash"]) <= hashes <= actual <= reserved)
+            if action in {"stop", "detach"}:
+                require(actual == hashes and type(detail["size"]) is int and detail["size"] == 0
+                        and detail["selection"] == [])
+            else:
+                require(detail == saved and detail["selection"] and positive(saved["size"])
+                        and all(positive(n) for _, n in saved["selection"]))
+                paths = [canonical(path) for path, _ in detail["selection"]]
+                require(len(set(paths)) == len(paths))
+                require(sum(positive(n) for _, n in detail["selection"]) == positive(detail["size"]))
+                if mode != "read":
+                    paths += [p.with_name(p.name + ".!qB") for p in paths]
+                scope(binding, role, paths, mode)
+                if mode == "read":
+                    static_read(binding, role, paths)
+                    for path, (_, size) in zip(paths, detail["selection"]):
+                        require(path.is_file() and path.stat().st_size == size)
+                        require(not os.path.lexists(path.with_name(path.name + ".!qB")))
+                volume = role["dataVolumeId"]
+                require(resources(volume, role["containerRoot"], paths, missing=mode != "read") <= actual)
+                for kind, vol, path in actual - hashes:
+                    require(kind in {"inode", "path"} and vol == volume)
+                    if kind == "path":
+                        require(any(normalized(str(p)) == path or normalized(str(p)).startswith(path + "/")
+                                    for p in paths))
+            require(db.execute("UPDATE submissions SET consumed_ns=?, generation=?, monotonic_ns=?, paused=? "
+                               "WHERE op=? AND proof=? AND consumed_ns IS NULL",
+                               (time.time_ns(), _process_generation(), time.monotonic_ns(), paused, op_id, proof)
+                               ).rowcount == 1, "操作已提交，需对账")
+
+    def _prepare(self, db, op_id, token, detail, target):
+        if detail and detail.get("action") and "site" in detail:
+            require(set(detail) == {"action", "instance", "hash", "site", "size", "selection"})
+            if detail["action"] == "recheck":
+                positive(target)
+            db.execute("INSERT INTO submissions(op,proof,target) VALUES(?,?,?)", (op_id, self._proof(token), target))
+
+    def reserve(self, op_id, owner, revision, keys, mode, *, detail=None, read_only=False, target_piece_count=None):
         """一次提交所有引用。只有显式证明不能补下、写入的只读操作可以共享。"""
         require(mode in {"read", "write", "delete"} and (mode != "read" or read_only is True))
         keys = _keys(keys)
@@ -205,8 +334,9 @@ class Ledger:
                 require(mode == entry["mode"] == "read" and entry["state"] not in {"unknown", "sending"},
                         "资源正在使用")
             db.execute("INSERT INTO operations VALUES(?,?,?,?,?,?,?)",
-                       (text(op_id), text(owner), token, positive(revision), mode, "reserved",
+                       (text(op_id), text(owner), self._proof(token), positive(revision), mode, "reserved",
                         json.dumps(detail or {}, allow_nan=False)))
+            self._prepare(db, op_id, token, detail, target_piece_count)
             db.executemany("INSERT INTO resources VALUES(?,?,?,?)",
                            [(*item, op_id) for item in sorted(keys)])
         return token
@@ -218,10 +348,10 @@ class Ledger:
         with self._write(revision) as (db, _):
             require(db.execute("UPDATE operations SET state=? WHERE op=? AND token=? AND state=? "
                                "AND owner=? AND revision=?",
-                               (target, op_id, token, expected, owner, revision)).rowcount == 1)
+                               (target, op_id, self._proof(token), expected, owner, revision)).rowcount == 1)
 
     @staticmethod
-    def _complete(row, evidence, binding, keys):
+    def _complete(db, row, evidence, binding, keys):
         """完成时逐文件验证选集、实体及状态，调用方必须提供本次实际下载器快照。"""
         detail = json.loads(row["detail"])
         require(row["mode"] != "delete" and evidence["instance"] == detail["instance"]
@@ -234,36 +364,148 @@ class Ledger:
         require(sum(positive(size) for _, size in files) == positive(detail["size"]))
         paths = [canonical(path) for path, _ in files]
         require(len(set(paths)) == len(files))
+        if detail.get("action") == "recheck":
+            # 验块完成需要整包分片及完整选集。跳选、等长坏块和临时文件均不能证明可启动。
+            attempt = db.execute("SELECT * FROM submissions WHERE op=? AND proof=?",
+                                 (row["op"], row["token"])).fetchone()
+            require(attempt and attempt["consumed_ns"] and attempt["target"] == positive(evidence["piece_count"]))
+            now = time.time_ns()
+            elapsed = time.monotonic_ns() - attempt["monotonic_ns"]
+            require(attempt["generation"] == _process_generation() and elapsed >= 0
+                    and abs(now - attempt["consumed_ns"] - elapsed) < 1_000_000_000)
+            require(evidence["state"] in {"stoppedUP", "pausedUP"} and
+                    attempt["consumed_ns"] < positive(evidence["checking_ns"]) < positive(evidence["stopped_ns"])
+                    < positive(evidence["confirmed_ns"]) <= now and now - evidence["confirmed_ns"] <= 300_000_000_000)
+            piece_size = positive(evidence["piece_size"])
+            require((detail["size"] + piece_size - 1) // piece_size == attempt["target"]
+                    and positive(evidence["pieces_have"]) == attempt["target"])
+            states = evidence.get("piece_states")
+            for sequence in (states, evidence["files"]):
+                require(isinstance(sequence, Sequence) and not isinstance(sequence, (str, bytes, bytearray, memoryview)))
+            require(states and len(states) == positive(evidence["piece_count"])
+                    and all(type(state) is int and state == 2 for state in states))
+            base = canonical(evidence["save_path"])
+            checked, indices = [], set()
+            for item in evidence["files"]:
+                require(isinstance(item, Mapping) and type(item["index"]) is int and item["index"] >= 0
+                        and item["index"] not in indices)
+                indices.add(item["index"])
+                name = text(item["name"])
+                require(str(Path(name)) == name and not Path(name).is_absolute() and positive(item["priority"])
+                        and type(item["progress"]) in (int, float) and item["progress"] == 1)
+                path = canonical(str(base / name))
+                require(not os.path.lexists(path.with_name(path.name + ".!qB")))
+                checked.append([str(path), positive(item["size"])])
+            require(sorted(checked) == files and indices == set(range(len(files))))
         expected = resources(role["dataVolumeId"], role["containerRoot"], paths)
         require(expected <= keys)
         for path, (_, size) in zip(paths, files):
             info = path.stat()
             require(info.st_size == size and info.st_nlink == 1)
 
-    def upgrade(self, op_id, token, owner, revision, keys, mode, *, detail=None):
+    def continue_paused(self, op_id, token, *, owner, revision, keys, detail, evidence,
+                        file_ids=(), priority=None):
+        """续用已明确成功的暂停新增或选集操作。每次变更须有新回读，不能从未知结果续用。"""
+        keys = _keys(keys)
+        with self._write(revision, held=True) as (db, binding):
+            proof = self._proof(token)
+            row = db.execute("SELECT * FROM operations WHERE op=? AND token=?", (op_id, proof)).fetchone()
+            require(row and row["owner"] == owner and row["revision"] == revision and
+                    row["mode"] == "write" and row["state"] == "checking")
+            prev = json.loads(row["detail"])
+            sent = db.execute("SELECT * FROM submissions WHERE op=? AND proof=?", (op_id, proof)).fetchone()
+            require(sent and sent["consumed_ns"] and sent["generation"] == _process_generation())
+            require((prev["action"] == "add" and sent["paused"] == 1) or
+                    (prev["action"] == "selection" and sent["projection"]))
+            require(evidence["verified"] is True and evidence["success"] is True and
+                    evidence["state"] in {"stoppedDL", "pausedDL", "stoppedUP", "pausedUP"} and
+                    all(evidence[k] is False for k in ("moving", "rechecking", "pending_write")))
+            now = time.time_ns()
+            require(sent["consumed_ns"] < positive(evidence["stopped_ns"]) < positive(evidence["confirmed_ns"])
+                    <= now and now - evidence["confirmed_ns"] <= 300_000_000_000)
+            require(abs(now - sent["consumed_ns"] - (time.monotonic_ns() - sent["monotonic_ns"])) < 1_000_000_000)
+            require(all(prev[k] == detail[k] == evidence[k] for k in ("instance", "hash", "site")))
+            role = next(r for r in binding["roles"].values() if r["instanceKey"] == prev["instance"])
+            require(positive(prev["site"]) in role["siteIds"] and positive(evidence["site"]) == positive(detail["site"]))
+            base = canonical(evidence["save_path"])
+            projection = []
+            for item in evidence["files"]:
+                name = text(item["name"])
+                require(not Path(name).is_absolute() and str(Path(name)) == name and
+                        type(item["index"]) is int and type(item["priority"]) is int and
+                        item["priority"] in (0, 1, 6, 7) and type(item["progress"]) in (float, int)
+                        and 0 <= item["progress"] <= 1)
+                projection.append([item["index"], str(canonical(str(base / name))), positive(item["size"]), item["priority"]])
+            projection.sort()
+            require(projection and [r[0] for r in projection] == list(range(len(projection))))
+            require(len({r[1] for r in projection}) == len(projection))
+            if prev["action"] == "add":
+                require(sorted(r[1:3] for r in projection) == prev["selection"] and all(r[3] for r in projection))
+            else:
+                require(projection == json.loads(sent["projection"]))
+            mutation = None
+            if detail["action"] == "selection":
+                require(type(priority) is int and priority in (0, 1, 6, 7) and file_ids)
+                require(all(type(i) is int and 0 <= i < len(projection) for i in file_ids))
+                require(len(set(file_ids)) == len(file_ids))
+                selected = [projection[i] for i in file_ids]
+                for r in selected:
+                    r[3] = priority
+                mutation = json.dumps([sorted(file_ids), priority])
+            else:
+                require(detail["action"] in {"start", "force_start"} and not file_ids and priority is None)
+                selected = [r for r in projection if r[3]]
+            require(selected and sorted(r[1:3] for r in selected) == detail["selection"]
+                    and positive(detail["size"]) == sum(r[2] for r in selected))
+            paths = [Path(r[1]) for r in selected]
+            paths += [p.with_name(p.name + ".!qB") for p in paths]
+            scope(binding, role, paths, "write")
+            held = {tuple(r) for r in db.execute("SELECT kind,volume,value FROM resources WHERE op=?", (op_id,))}
+            needed = resources(role["dataVolumeId"], role["containerRoot"], paths, missing=True)
+            require(needed | aliases(prev["hash"]) <= keys)
+            require({k for k in keys if k[0] != "inode"} <= held)
+            require(all(r["op"] == op_id for r in self._active(db, held | keys)))
+            new = secrets.token_hex(24)
+            self._prepare(db, op_id, new, detail, None)
+            db.execute("UPDATE submissions SET projection=?,mutation=? WHERE op=? AND proof=?",
+                       (json.dumps(projection), mutation, op_id, self._proof(new)))
+            db.executemany("INSERT OR IGNORE INTO resources VALUES(?,?,?,?)",
+                           [(*key, op_id) for key in sorted(keys)])
+            db.execute("UPDATE operations SET state='upgraded',token=?,detail=? WHERE op=?",
+                       (self._proof(new), json.dumps(detail, allow_nan=False), op_id))
+        return new
+
+    def upgrade(self, op_id, token, owner, revision, keys, mode, *, detail=None, target_piece_count=None):
         """在原引用上原子扩展范围、复用或升级。冲突不变更任何键或令牌。"""
         require(mode in {"read", "write", "delete"})
         keys = _keys(keys)
         with self._write(revision) as (db, binding):
             row = db.execute("SELECT * FROM operations WHERE op=?", (op_id,)).fetchone()
-            require(row and row["owner"] == owner and row["token"] == token and row["revision"] == revision
+            require(row and row["owner"] == owner and row["token"] == self._proof(token) and row["revision"] == revision
                     and row["state"] == "seeding" and row["mode"] == "read")
             previous = json.loads(row["detail"])
             if detail is not None:
-                require(detail["instance"] == previous["instance"] and detail["hash"] == previous["hash"])
+                require(detail["instance"] == previous["instance"] and detail["hash"] == previous["hash"]
+                        and detail.get("site") == previous.get("site"))
+                if detail.get("action") in {"stop", "detach"}:
+                    require(mode == "read" and detail["selection"] == [] and detail["size"] == 0)
+                    detail = dict(previous, action=detail["action"])
                 role = next(r for r in binding["roles"].values() if r["instanceKey"] == detail["instance"])
                 paths = [canonical(path) for path, _ in detail["selection"]]
-                require(mode == "write" and resources(role["dataVolumeId"], role["containerRoot"],
-                        paths, missing=True) <= keys)
+                if mode != "write":
+                    require(detail["selection"] == previous["selection"] and detail["size"] == previous["size"])
+                if detail.get("action") not in {"stop", "detach"}:
+                    require(resources(role["dataVolumeId"], role["containerRoot"], paths, missing=True) <= keys)
             held = {tuple(r) for r in db.execute("SELECT kind,volume,value FROM resources WHERE op=?", (op_id,))}
             for other in self._active(db, keys | held):
                 require(other["op"] == op_id or (mode == other["mode"] == "read"
                         and other["state"] not in {"unknown", "sending"}))
             new = secrets.token_hex(24)
+            self._prepare(db, op_id, new, detail or previous, target_piece_count)
             db.executemany("INSERT OR IGNORE INTO resources VALUES(?,?,?,?)",
                            [(*key, op_id) for key in sorted(keys)])
             db.execute("UPDATE operations SET state='upgraded',mode=?,token=?,detail=? WHERE op=?",
-                       (mode, new, json.dumps(detail or previous, allow_nan=False), op_id))
+                       (mode, self._proof(new), json.dumps(detail or previous, allow_nan=False), op_id))
         return new
 
     def reconcile(self, op_id, evidence):
@@ -271,7 +513,7 @@ class Ledger:
         with self._write(evidence["revision"]) as (db, binding):
             row = db.execute("SELECT * FROM operations WHERE op=?", (op_id,)).fetchone()
             require(row and row["state"] in {"sending", "unknown", "checking", "seeding"})
-            require(evidence["token"] == row["token"] and evidence["owner"] == row["owner"]
+            require(self._proof(evidence["token"], reconcile=True) == row["token"] and evidence["owner"] == row["owner"]
                     and positive(evidence["revision"]) == row["revision"] and evidence["verified"] is True)
             keys = _keys(evidence["keys"])
             held = {tuple(r) for r in db.execute("SELECT kind,volume,value FROM resources WHERE op=?", (op_id,))}
@@ -285,19 +527,22 @@ class Ledger:
                            [(*key, op_id) for key in sorted(keys)])
             db.execute("DELETE FROM resources WHERE op=? AND kind='slot'", (op_id,))
             if evidence["complete"] is True:
-                self._complete(row, evidence, binding, keys)
-                token = secrets.token_hex(24) if row["mode"] == "write" else row["token"]
-                db.execute("UPDATE operations SET state='seeding', mode='read', token=? WHERE op=?", (token, op_id))
+                self._complete(db, row, evidence, binding, keys)
+                token = evidence["token"]
+                if row["mode"] == "write":
+                    fresh = secrets.token_hex(24)
+                    token = self.receipt(fresh) if token.startswith("receipt:") else fresh
+                db.execute("UPDATE operations SET state='seeding', mode='read', token=? WHERE op=?", (self._proof(token, reconcile=True), op_id))
                 return token
             else:
                 require(evidence["complete"] is False and row["state"] != "seeding")
                 db.execute("UPDATE operations SET state='checking' WHERE op=?", (op_id,))
-                return row["token"]
+                return evidence["token"]
 
     def release(self, op_id, token, evidence):
         """未发请求或双端已对账且无义务时，仅释放自身引用，保留操作号墓碑。"""
         with self._write(evidence["revision"]) as (db, _):
-            row = db.execute("SELECT * FROM operations WHERE op=? AND token=?", (op_id, token)).fetchone()
+            row = db.execute("SELECT * FROM operations WHERE op=? AND token=?", (op_id, self._proof(token))).fetchone()
             require(row and row["state"] in ACTIVE and evidence["owner"] == row["owner"]
                     and positive(evidence["revision"]) == row["revision"])
             require((row["state"] == "reserved" and evidence.get("unsent") is True)
