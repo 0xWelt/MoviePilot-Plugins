@@ -41,6 +41,7 @@ export const taskDefaults = {
   del_no_free: false,
   qb_category: null,
   strict_admission: false,
+  smart_mode: false,
   min_free_minutes: null,
   non_hr_label: null,
   site_hr_active: false,

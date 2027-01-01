@@ -42,6 +42,8 @@ from app.sdk.utilities import StringUtils
 
 from .models import BrushFlowSettingsPayload, BrushTaskPayload, BrushTaskStatePayload, ReclaimPreview
 from .preview import plan_reclaim, sample_upload
+from .site_rules import read_site_rules
+from .smart import Decision, evaluate
 from .binding import require
 from .routing import Router, site_key
 
@@ -185,6 +187,7 @@ class BrushTaskConfig:
         self.del_no_free = bool(config.get("del_no_free", False)) if self.freeleech in {"free", "2xfree"} else False
         self.qb_category = self._clean_text(config.get("qb_category"))
         self.strict_admission = bool(config.get("strict_admission", False))
+        self.smart_mode = config.get("smart_mode", False)
         self.min_free_minutes = self._parse_number(config.get("min_free_minutes"))
         self.non_hr_label = self._clean_text(config.get("non_hr_label"))
         self.site_hr_active = bool(config.get("site_hr_active", False))
@@ -223,6 +226,8 @@ class BrushTaskConfig:
         """返回可持久化和供前端编辑的任务配置"""
         data = {"id": self.id, "name": self.name}
         data.update({field: getattr(self, field) for field in TASK_CONFIG_FIELDS})
+        if self.smart_mode is not False:
+            data["smart_mode"] = self.smart_mode
         if self.instance_key is not None:
             data["instance_key"] = self.instance_key
         return data
@@ -236,7 +241,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "站点刷流"
     plugin_desc = "自动托管多个站点刷流任务，并独立调度、统计与诊断。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.1.17"
+    plugin_version = "6.1.18"
     plugin_author = "jxxghp,InfinityPacer,Seed680"
     author_url = "https://github.com/InfinityPacer"
     plugin_config_prefix = "brushflow_"
@@ -415,6 +420,13 @@ class BrushFlow(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "立即检查刷流种子",
+            },
+            {
+                "path": "/rules/preview",
+                "endpoint": self.preview_rules,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "只读计算任务生效站规",
             },
             {
                 "path": "/tasks/{task_id}/preview",
@@ -608,6 +620,8 @@ class BrushFlow(_PluginBase):
             return schemas.Response(success=False, message="任务正在执行，请稍后再修改")
         task_data = payload.model_dump()
         previous = self._task_configs[task_id]
+        if "smart_mode" not in payload.model_fields_set:
+            task_data["smart_mode"] = previous.smart_mode
         if task_data["instance_key"] is None:
             task_data.pop("instance_key")
             if previous.instance_key is not None:
@@ -669,6 +683,33 @@ class BrushFlow(_PluginBase):
     def check_task(self, task_id: str) -> schemas.Response:
         """异步提交单个任务的立即状态检查"""
         return self._submit_task_operation(task_id, "check")
+
+    @staticmethod
+    def _site_decision(task: BrushTaskConfig) -> Optional[Decision]:
+        """只从宿主本地站点表投影身份；手动模式不触碰规则文件。"""
+        if task.smart_mode is False:
+            return None
+        try:
+            if task.smart_mode is not True:
+                raise ValueError
+            sites = SiteOper().list_order_by_pri()
+            site, = [item for item in sites if item.id == task.site_id]
+            if site.is_active is not True or site.public not in (False, 0):
+                raise ValueError
+            domain = site.domain.lower().removesuffix(".")
+            if not domain or domain.endswith("."):
+                raise ValueError
+            if sum((item.domain or "").lower().removesuffix(".") == domain for item in sites) != 1:
+                raise ValueError
+            facts = read_site_rules(settings.CONFIG_PATH, site.id, source="moviepilot", domain=domain)
+            return evaluate(task, facts)
+        except Exception:
+            return Decision(blocked=["本地站规、站点身份或有效期无法核实"])
+
+    def preview_rules(self, payload: BrushTaskPayload) -> schemas.Response:
+        """编辑器只读预览，不保存草稿、不访问下载器或消费请求额度。"""
+        decision = self._site_decision(BrushTaskConfig(payload.model_dump()))
+        return schemas.Response(success=True, data=decision.preview() if decision else None)
 
     def preview_reclaim(self, task_id: str, payload: ReclaimPreview) -> schemas.Response:
         """使用传入的候选和单次下载器快照，不访问站点、不触发任务或改变托管状态。"""
@@ -1513,6 +1554,11 @@ class BrushFlow(_PluginBase):
     ) -> None:
         """获取当前任务站点候选并逐项执行保留的选种规则"""
         task = self._get_task_config()
+        decision = self._site_decision(task)
+        if decision and decision.blocked:
+            report["result"] = "admission_stopped"
+            report["reason_counts"][decision.blocked[0]] += 1
+            return
         logger.info(f"刷流任务 [{task.name}] 开始获取站点 {site.name} 的新种子")
         torrents = TorrentsChain().rss(domain=site.domain) if task.rss_support else TorrentsChain().browse(domain=site.domain)
         if not torrents:
@@ -1688,8 +1734,12 @@ class BrushFlow(_PluginBase):
         )
 
     @staticmethod
-    def _strict_candidate(task: BrushTaskConfig, torrent: TorrentInfo) -> Optional[str]:
+    def _strict_candidate(task: BrushTaskConfig, torrent: TorrentInfo, decision=None) -> Optional[str]:
         """严格准入只接受可验证的免费窗口和考核策略。"""
+        decision = decision or BrushFlow._site_decision(task)
+        if decision and decision.blocked:
+            return decision.blocked[0]
+        label = decision.label if decision else task.non_hr_label
         if torrent.site != task.site_id:
             return "候选站点不匹配"
         if not task.except_subscribe or not task.freeleech or torrent.downloadvolumefactor != 0:
@@ -1697,8 +1747,8 @@ class BrushFlow(_PluginBase):
         if task.site_hr_active and task.hr == "yes":
             return "全站考核与排除 H&R 冲突"
         if not task.site_hr_active and (
-            task.hr != "yes" or torrent.hit_and_run is not False or not task.non_hr_label
-            or task.non_hr_label not in (torrent.labels or [])
+            task.hr != "yes" or torrent.hit_and_run is not False or not label
+            or (decision and not isinstance(torrent.labels, list)) or label not in (torrent.labels or [])
         ):
             return "缺少明确的免考核标记"
         if not task.min_free_minutes or task.min_free_minutes <= 0 or not torrent.size or torrent.size <= 0:
@@ -2989,8 +3039,11 @@ class BrushFlow(_PluginBase):
         if not task or not torrent.enclosure:
             logger.error(f"获取种子下载链接失败：{torrent.title}")
             return None
+        decision = self._site_decision(task)
+        if decision and decision.blocked:
+            return None
         if task.strict_admission and (
-            records is None or self._strict_candidate(task, torrent) or self._strict_inventory(task)
+            records is None or self._strict_candidate(task, torrent, decision) or self._strict_inventory(task)
         ):
             return None
         if self._dual_mode():
@@ -3004,7 +3057,9 @@ class BrushFlow(_PluginBase):
                             return None
             except Exception:
                 return None
-        up_speed = int(task.up_speed) if task.up_speed else None
+        if decision and self._site_decision(task) != decision:
+            return None
+        up_speed = decision.upload if decision else (int(task.up_speed) if task.up_speed else None)
         down_speed = int(task.dl_speed) if task.dl_speed else None
         torrent_content: Union[str, bytes] = torrent.enclosure
         proxies = settings.PROXY if torrent.site_proxy else None
@@ -3025,6 +3080,8 @@ class BrushFlow(_PluginBase):
             return None
         if task.site_skip_tips and isinstance(torrent_content, str):
             torrent_content = self.__reset_download_url(torrent_content, torrent.site)
+        if decision and (indirect_download or task.site_skip_tips) and self._site_decision(task) != decision:
+            return None
         if indirect_download:
             torrent_content = self.__download_indirect_content(torrent, torrent_content, proxies)
             if not torrent_content:
@@ -3046,7 +3103,7 @@ class BrushFlow(_PluginBase):
                     self.__calculate_seeding_torrents_size(records), torrent.size)[0])
                 require(self.__filter_torrents_contains_subscribe([torrent], self.__get_subscribe_titles()))
             try:
-                return self._router().add(self, task, torrent, records, torrent_content, validate)
+                return self._router().add(self, task, torrent, records, torrent_content, validate, decision=decision)
             except Exception:
                 return None
         downloader = self.downloader
@@ -3083,7 +3140,8 @@ class BrushFlow(_PluginBase):
                 records[expected] = reservation
                 self._save_current_task_data("torrents", records)
                 saved = self._current_task_data("torrents", {})
-                if saved != records or self._strict_candidate(task, torrent):
+                current = self._site_decision(task)
+                if saved != records or current != decision or self._strict_candidate(task, torrent, current):
                     # 尚未发送请求。保留回读时的其他记录，包括同哈希的替换记录。
                     records.update(saved)
                     if records.get(expected) == reservation:

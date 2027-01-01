@@ -10,6 +10,7 @@ const props = defineProps({
   downloaders: { type: Array, default: () => [] },
   globalDynamicDelete: { type: Boolean, default: false },
   saving: { type: Boolean, default: false },
+  previewRules: { type: Function, required: true },
 })
 
 const emit = defineEmits(['update:modelValue', 'save'])
@@ -31,6 +32,32 @@ watch(
     activeTab.value = 'base'
   },
 )
+
+const decision = ref(null)
+const pending = ref(false)
+let generation = 0
+
+// 草稿或站点变化后，旧请求不能覆盖当前预览。
+watch([localTask, () => props.modelValue], () => {
+  generation++
+  decision.value = null
+  pending.value = false
+}, { deep: true })
+
+async function preview() {
+  const current = ++generation
+  pending.value = true
+  decision.value = null
+  try {
+    const result = await props.previewRules(normalizeTask(localTask.value))
+    if (!Array.isArray(result?.blocked)) throw new Error()
+    if (generation === current) decision.value = result
+  } catch {
+    if (generation === current) decision.value = { blocked: ['请检查任务必填项和本地站规'] }
+  } finally {
+    if (generation === current) pending.value = false
+  }
+}
 
 // 关闭编辑器并丢弃尚未保存的草稿。
 function closeDialog() {
@@ -229,7 +256,20 @@ async function saveTask() {
                   <VSwitch v-model="localTask.except_subscribe" label="排除订阅" color="primary" hide-details inset />
                   <VSwitch v-model="localTask.site_hr_active" label="全站 H&R" color="primary" hide-details inset />
                   <VSwitch v-model="localTask.strict_admission" label="严格准入（仅 qB，禁用自动删除）" color="primary" hide-details inset />
+                  <VSwitch v-model="localTask.smart_mode" label="智能模式（本地已核站规）" color="primary" hide-details inset />
                 </div>
+                <template v-if="localTask.smart_mode">
+                  <VBtn variant="tonal" :loading="pending" :disabled="!localTask.site_id" @click="preview">
+                    预览生效设置
+                  </VBtn>
+                  <VAlert v-if="decision" :type="decision.blocked.length ? 'warning' : 'info'" variant="tonal" density="compact">
+                    <div>单种上传（KiB/s） · 手填 {{ localTask.up_speed || '未设' }} · 生效 {{ decision.upload ?? '未派生' }}</div>
+                    <div v-if="decision.label">已核免考核标签 · {{ decision.label }}</div>
+                    <div v-for="(line, i) in decision.notes" :key="i">{{ line }}</div>
+                    <div v-for="(line, i) in decision.blocked" :key="'block' + i">暂停新增 · {{ line }}</div>
+                  </VAlert>
+                  <div class="text-caption">仅在严格准入下新增。执行时重新核实，不更改手填设置、路由和任务开关。</div>
+                </template>
                 <template v-if="localTask.strict_admission">
                   <VAlert type="info" variant="tonal" density="compact">
                     仅允许免费种子，必须排除订阅。全站考核需关闭排除 H&amp;R，已有一项即暂停新增。其他任务需排除 H&amp;R 且有明确的免考核标签。
@@ -301,7 +341,7 @@ async function saveTask() {
                 </header>
                 <VRow>
                   <VCol cols="12" md="6">
-                    <VTextField v-model.number="localTask.up_speed" type="number" min="0" label="上传限速（KB/s）" />
+                    <VTextField v-model.number="localTask.up_speed" type="number" min="0" label="上传限速（KiB/s）" />
                   </VCol>
                   <VCol cols="12" md="6">
                     <VTextField v-model.number="localTask.dl_speed" type="number" min="0" label="下载限速（KB/s）" />
