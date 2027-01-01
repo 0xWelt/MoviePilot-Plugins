@@ -4,6 +4,12 @@ from collections.abc import Mapping
 from pathlib import Path
 
 
+def site_key(value):
+    """数字站点的整数、字符串和前导零写法指向同一登记与请求额度。"""
+    key = str(value)
+    return (key.lstrip("0") or "0") if key.isascii() and key.isdecimal() else key
+
+
 def source_allowed(labels, excluded, added):
     """排除刷流、已有辅种与用户指定标签，普通的单个整理标签不能代表辅种。"""
     tags = {label.strip() for label in labels if label and label.strip()}
@@ -16,8 +22,8 @@ def source_allowed(labels, excluded, added):
 
 def target_name(site, registered, fallback, configs):
     """站点指定优先；否则使用插件原分离目标或宿主默认下载器。"""
-    key = str(site.get("id") or "")
-    matches = [row for row in registered if str(row.id) == key]
+    key = site_key(site.get("id"))
+    matches = [row for row in registered if site_key(row.id) == key]
     if len(matches) > 1 or (matches and not matches[0].is_active):
         return None
     name = matches[0].downloader if matches else site.get("downloader")

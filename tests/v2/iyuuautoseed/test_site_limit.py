@@ -98,3 +98,35 @@ def test_config_saved_and_reloaded(monkeypatch):
     assert plugin._request_rules == {"*": (3, 12, 40), "7": (0, 5, 20)}
     plugin.init_plugin({"enabled": False, "site_request_limits": "broken"})
     assert plugin._request_rules is None
+
+
+def test_aliases_share_counts_and_old_rows(tmp_path):
+    """多端下同站的数字 ID、字符串和旧零前缀记录共用同一预算。"""
+    import sqlite3
+    from contextlib import closing
+
+    budget = SiteBudget(tmp_path)
+    budget.check("007", (None, 1, None), reserve=True)
+    with pytest.raises(SiteLimitReached, match="本轮"):
+        budget.check(7, (None, 1, None))
+    with closing(sqlite3.connect(budget.path)) as db, db:
+        db.execute("UPDATE requests SET site = '007'")
+    with pytest.raises(SiteLimitReached, match="24 小时"):
+        SiteBudget(tmp_path).check("7", (None, None, 1))
+    budget.check("8", (None, None, 1))
+
+
+def test_partial_override_round_trip():
+    from app.plugins.iyuuautoseed.fetch_form import build_form, edited_limits, resolve
+
+    text = "* 6 4 20\n7 0 10 30\n9 1 2 3"
+    _, model = build_form([{"value": 7, "title": "示例站"}], parse_limits(text), text)
+    model.update(fetch_7_round=None, fetch_7_daily="", fetch_default_daily="35")
+    rules = parse_limits(edited_limits(text, model))
+    assert rules["7"] == (0, None, None)
+    assert resolve(rules, "7") == (0, 4, 35)
+    assert resolve(rules, "9") == (1, 2, 3)
+    assert resolve({}, "7") is None
+    for bad in ("-1", "0", "1.5", "1\n2 3 4 5"):
+        with pytest.raises(ValueError):
+            parse_limits(edited_limits(text, {"fetch_7_daily": bad}))
