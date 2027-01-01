@@ -43,7 +43,7 @@ from app.sdk.utilities import StringUtils
 from .models import BrushFlowSettingsPayload, BrushTaskPayload, BrushTaskStatePayload, ReclaimPreview
 from .preview import plan_reclaim, sample_upload
 from .site_rules import read_site_rules
-from .smart import Decision, evaluate
+from .smart import Decision, evaluate, manual_bps, submission_limit
 from .binding import require
 from .routing import Router, site_key
 
@@ -241,7 +241,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "站点刷流"
     plugin_desc = "自动托管多个站点刷流任务，并独立调度、统计与诊断。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.1.19"
+    plugin_version = "6.1.20"
     plugin_author = "jxxghp,InfinityPacer,Seed680"
     author_url = "https://github.com/InfinityPacer"
     plugin_config_prefix = "brushflow_"
@@ -708,8 +708,41 @@ class BrushFlow(_PluginBase):
 
     def preview_rules(self, payload: BrushTaskPayload) -> schemas.Response:
         """编辑器只读预览，不保存草稿、不访问下载器或消费请求额度。"""
-        decision = self._site_decision(BrushTaskConfig(payload.model_dump()))
-        return schemas.Response(success=True, data=decision.preview() if decision else None)
+        task = BrushTaskConfig(payload.model_dump())
+        result = self._site_decision(task) or Decision()
+        role = None
+        try:
+            if not task.smart_mode:
+                result.bps = manual_bps(task.up_speed)
+            if task.instance_key or self._dual_mode():
+                if not task.instance_key:
+                    raise ValueError
+                role = self._router().preview_role(task)
+                qb = True
+                cap = role["uploadLimitBps"]
+                reason = f"{cap} B/s" if cap else "不限"
+                result.notes.append(f"角色总限 {reason}，提交时复核实时值")
+            else:
+                helper = DownloaderHelper()
+                qb = helper.is_downloader("qbittorrent", name=task.downloader)
+                if not qb and (task.strict_admission or not helper.is_downloader("transmission", name=task.downloader)):
+                    raise ValueError
+        except Exception:
+            result.blocked.append("下载器、角色总限或手填上限待核")
+            return schemas.Response(success=True, data=result.preview())
+        if result.blocked:
+            return schemas.Response(success=True, data=result.preview())
+        try:
+            actual = submission_limit(result.bps, qb=qb, role=role)
+        except ValueError:
+            result.blocked.append("上传上限超出通道可表示范围")
+            return schemas.Response(success=True, data=result.preview())
+        if role and actual != result.bps:
+            result.notes.append("本次提交受角色总限约束")
+        elif not qb and actual:
+            result.notes.append("Transmission 按整单位向下取值，添加后设置")
+        return schemas.Response(success=True, data=dict(result.preview(), submit_limit=actual,
+                                                        submit_unit="B/s" if qb else "KB/s"))
 
     def preview_reclaim(self, task_id: str, payload: ReclaimPreview) -> schemas.Response:
         """使用传入的候选和单次下载器快照，不访问站点、不触发任务或改变托管状态。"""
@@ -1776,7 +1809,8 @@ class BrushFlow(_PluginBase):
                 router = self._router()
                 router.verify_task(task)
                 expected = getattr(self._task_context, "version", None) if snapshot is None else None
-                with router.snapshot(task, expected=expected, readonly=snapshot is not None, writing=True) as (_, version, _, _, live, _):
+                with router.snapshot(task, expected=expected, readonly=snapshot is not None, writing=True) as (_, version, role, _, live, _):
+                    submission_limit(None, qb=True, role=role)  # 取种前核实角色上限可表示。
                     router.audit(self, task, live)
                     if snapshot is None:
                         self._task_context.version = version
@@ -3059,7 +3093,16 @@ class BrushFlow(_PluginBase):
                 return None
         if decision and self._site_decision(task) != decision:
             return None
-        up_speed = decision.upload if decision else (int(task.up_speed) if task.up_speed else None)
+        try:
+            cap = decision.bps if decision else manual_bps(task.up_speed)
+            if cap is not None and cap < 1024 and not self._dual_mode():
+                service = self.service_info
+                if not service:
+                    return None
+                submission_limit(cap, qb=DownloaderHelper().is_downloader("qbittorrent", service=service))
+        except ValueError:
+            logger.warning("单种上传上限超出通道可表示范围，本次不新增")
+            return None
         down_speed = int(task.dl_speed) if task.dl_speed else None
         torrent_content: Union[str, bytes] = torrent.enclosure
         proxies = settings.PROXY if torrent.site_proxy else None
@@ -3106,13 +3149,13 @@ class BrushFlow(_PluginBase):
                 return self._router().add(self, task, torrent, records, torrent_content, validate, decision=decision)
             except Exception:
                 return None
-        downloader = self.downloader
         service = self.service_info
-        if not downloader or not service:
+        if not service or not service.instance:
             return None
+        downloader = service.instance
         downloader_helper = DownloaderHelper()
         if downloader_helper.is_downloader("qbittorrent", service=service):
-            up_limit = up_speed * 1024 if up_speed else None
+            up_limit = submission_limit(cap, qb=True)
             down_limit = down_speed * 1024 if down_speed else None
             random_tag = StringUtils.generate_random_str(10)
             if isinstance(torrent_content, str) and not torrent_content.startswith("magnet"):
@@ -3166,6 +3209,11 @@ class BrushFlow(_PluginBase):
                 logger.error(f"刷流任务 [{task.name}] 获取种子 Hash 失败")
             return torrent_hash
         if not task.strict_admission and downloader_helper.is_downloader("transmission", service=service):
+            try:
+                up_speed = submission_limit(cap, qb=False)
+            except ValueError:
+                logger.warning("单种上传上限低于 Transmission 精度，本次不新增")
+                return None
             if isinstance(torrent_content, str) and not torrent_content.startswith("magnet"):
                 response = RequestUtils(cookies=cookies, proxies=proxies, ua=torrent.site_ua).get_res(
                     url=torrent_content
