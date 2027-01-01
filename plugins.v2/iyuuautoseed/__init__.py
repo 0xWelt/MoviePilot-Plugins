@@ -28,6 +28,7 @@ from app.helper.torrent import TorrentHelper
 from app.log import logger
 from app.plugins import _PluginBase
 from app.plugins.iyuuautoseed.iyuu_helper import IyuuHelper
+from app.plugins.iyuuautoseed.routing import reuse_path, source_allowed, source_manifest, target_name
 from app.plugins.iyuuautoseed.site_limit import LimitedTorrentHelper, SiteBudget, SiteLimitReached, parse_limits
 from app.schemas import NotificationType, ServiceInfo
 from app.schemas.types import EventType
@@ -75,7 +76,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.47"
+    plugin_version = "2.56"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -95,10 +96,11 @@ class IYUUAutoSeed(_PluginBase):
     _cron = None
     _dead_protect_hours = 6
     _dead_seed_clean = False
-    _skipverify = False
+    _manual_start = False
     _onlyonce = False
     _token = None
     _downloaders = []
+    _source_unavailable = False
     # 辅种下载器
     _auto_downloader = None
     # 自动分类
@@ -185,7 +187,6 @@ class IYUUAutoSeed(_PluginBase):
     _addhosttotag = False
     _size = None
     _clearcache = False
-    _auto_start = False
     # 退出事件
     _event = Event()
     # 种子链接xpaths
@@ -255,12 +256,38 @@ class IYUUAutoSeed(_PluginBase):
     dead = 0
     skipped = 0
 
+    def __hold_invalid_source(self, config):
+        """旧名称全部失效时，先停业务并只改原配置中的启用位，等待用户重选。"""
+        selected = (config or {}).get("downloaders")
+        if not selected:
+            return False
+        try:
+            configs = DownloaderHelper().get_configs()
+            if isinstance(selected, list) and any(
+                name in selected and row.type in ("qbittorrent", "transmission")
+                for name, row in configs.items()
+            ):
+                return False
+        except Exception:
+            logger.warning("读取扫描下载器配置失败，暂停辅种")
+
+        self._enabled = self._onlyonce = False
+        self._downloaders = selected
+        self._config_loaded = False
+        self.stop_service()
+        self.iyuu_helper = None
+        if config.get("enabled"):
+            try:
+                if self.update_config({**config, "enabled": False}) is False:
+                    logger.error("未能保存业务关闭状态，本次不启动辅种")
+            except Exception:
+                logger.error("保存业务关闭状态异常，本次不启动辅种")
+        logger.warning("所选扫描下载器不可用，请重新选择后再启用辅种")
+        return True
+
     def init_plugin(self, config: dict = None):
-        self._error_caches = {}
-        self._success_caches = {}
-        self._permanent_error_caches = {}
-        self._last_cache_save = 0.0
-        # 只有走完配置读取的实例才允许落盘，避免初始化顺序调整后静默失效
+        # 先检查选源。停用时仍解析设置页需要的规则，不清理缓存或启动调度。
+        self._source_unavailable = self.__hold_invalid_source(config)
         self._config_loaded = False
 
         self._site_request_limits = (config or {}).get("site_request_limits") or ""
@@ -270,10 +297,22 @@ class IYUUAutoSeed(_PluginBase):
             self._request_rules = None
             logger.error(f"单站取种限频配置无效：{exc}，暂停取种，请修正配置")
 
+        if self._source_unavailable:
+            return
+        self._error_caches = {}
+        self._success_caches = {}
+        self._permanent_error_caches = {}
+        self._last_cache_save = 0.0
+
+        # 保留本插件其他版本写入的字段，不因保存运行期缓存丢失设置。
+        self._saved_config = dict(config or {})
         # 读取配置
         if config:
             self._enabled = config.get("enabled")
-            self._skipverify = config.get("skipverify")
+            # 迁移旧版“跳过校验且未启用自动开始”的手动启动意图。
+            self._manual_start = config.get(
+                "manual_start", bool(config.get("skipverify") and not config.get("auto_start"))
+            )
             self._onlyonce = config.get("onlyonce")
             self._cron = config.get("cron")
             self._dead_protect_hours = float(config.get("dead_seed_protect_hours")) if config.get("dead_seed_protect_hours") else 6
@@ -288,8 +327,6 @@ class IYUUAutoSeed(_PluginBase):
             self._labelsafterseed = config.get("labelsafterseed") if config.get("labelsafterseed") else "已整理,辅种"
             self._categoryafterseed = config.get("categoryafterseed")
             self._auto_category = config.get("auto_category")
-            self._auto_start = config.get("auto_start")
-            self._reuse_save_path = config.get("reuse_save_path", True)
             self._addhosttotag = config.get("addhosttotag")
             try:
                 self._size = float(config.get("size")) if config.get("size") else 0
@@ -373,7 +410,9 @@ class IYUUAutoSeed(_PluginBase):
 
         active_services = {}
         for service_name, service_info in services.items():
-            if service_info.instance.is_inactive():
+            if service_info.type not in ("qbittorrent", "transmission"):
+                continue
+            if not service_info.instance or service_info.instance.is_inactive():
                 logger.warning(f"下载器 {service_name} 未连接，请检查配置")
             else:
                 active_services[service_name] = service_info
@@ -384,24 +423,39 @@ class IYUUAutoSeed(_PluginBase):
 
         return active_services
 
-    @property
-    def auto_service_info(self) -> ServiceInfo | None:
-        """
-        服务信息
-        """
-        if not self._auto_downloader:
-            logger.debug("尚未配置主辅分离下载器，辅种不分离")
+    def __route(self, site, source, path):
+        """以目标站确定接收端，查重覆盖已启用的 qB 与 Transmission。"""
+        helper = DownloaderHelper()
+        configs = helper.get_configs()
+        registered = SiteOper().list_order_by_pri()
+        if not any(str(row.id) == str(site.get("id")) for row in registered):
+            custom = [row for row in self.__custom_sites() if str(row.get("id")) == str(site.get("id"))]
+            if len(custom) != 1:
+                return None
+        name = target_name(site, registered, self._auto_downloader, configs)
+        configs = {key: c for key, c in configs.items() if c.type in ("qbittorrent", "transmission")}
+        services = helper.get_services(name_filters=list(configs)) if configs else {}
+        if (name not in configs or not services or source.name not in configs
+                or any(not services.get(key) or services[key].name != key
+                       or not services[key].instance or services[key].instance.is_inactive()
+                       for key in configs)):
             return None
+        target = services[name]
+        directory = reuse_path(source, target, path)
+        if not directory:
+            return None
+        return target, directory, [services[key] for key in configs if key != name]
 
-        service = DownloaderHelper().get_service(name=self._auto_downloader)
-        if not service:
-            logger.warning("获取主辅分离下载器实例失败，请检查配置")
-            return None
-
-        if service.instance.is_inactive():
-            logger.warning(f"下载器 {service.name} 未连接，请检查配置")
-            return None
-        return service
+    def __peer_conflict(self, peers, info_hash):
+        """其他端只查重，查不到确切结果时跳过，绝不认领或启动其任务。"""
+        for peer in peers:
+            found = self.__lookup_torrents(peer, info_hash)
+            if found is None:
+                return True
+            if found:
+                self.exist += 1
+                return True
+        return False
 
     def get_state(self) -> bool:
         return True if self._enabled and self._cron and self._token and self._downloaders else False
@@ -450,6 +504,9 @@ class IYUUAutoSeed(_PluginBase):
             {
                 'component': 'VForm',
                 'content': [
+                    *([{"component": "VAlert", "props": {"type": "warning", "variant": "tonal", "class": "mb-4"},
+                        "text": "原扫描下载器不可用，辅种已暂停。请重新选择扫描下载器并保存，再启用插件。"}]
+                      if self._source_unavailable else []),
                     {
                         'component': 'VRow',
                         'content': [
@@ -607,7 +664,9 @@ class IYUUAutoSeed(_PluginBase):
                                             'multiple': True,
                                             'clearable': True,
                                             'model': 'downloaders',
-                                            'label': '下载器',
+                                            'label': '扫描下载器',
+                                            'hint': '只扫描已完成的 BT / PT，自动排除刷流和已有辅种。',
+                                            'persistent-hint': True,
                                             'items': [{"title": config.name, "value": config.name}
                                                       for config in DownloaderHelper().get_configs().values()]
                                         }
@@ -627,7 +686,10 @@ class IYUUAutoSeed(_PluginBase):
                                             'chips': True,
                                             'clearable': True,
                                             'model': 'auto_downloader',
-                                            'label': '主辅分离',
+                                            'label': '未分流站点的下载器',
+                                            'placeholder': '使用 MoviePilot 默认下载器',
+                                            'hint': '优先使用目标站点指定的下载器。指定端不可用时跳过。',
+                                            'persistent-hint': True,
                                             'items': [{"title": config.name, "value": config.name}
                                                       for config in DownloaderHelper().get_configs().values()]
                                         }
@@ -771,84 +833,23 @@ class IYUUAutoSeed(_PluginBase):
                         'component': 'VRow',
                         'content': [
                             {
-                                'component': 'VCol',
-                                'props': {
-                                    'cols': 12,
-                                    'md': 3
-                                },
-                                'content': [
-                                    {
-                                        'component': 'VSwitch',
-                                        'props': {
-                                            'model': 'addhosttotag',
-                                            'label': '将站点名添加到标签中',
-                                        }
-                                    }
-                                ]
+                                'component': 'VCol', 'props': {'cols': 12, 'md': 4},
+                                'content': [{'component': 'VSwitch', 'props': {
+                                    'model': 'manual_start', 'label': '校验后手动开始（仅 qB）',
+                                    'hint': '默认在整种校验通过后自动开始做种。', 'persistent-hint': True
+                                }}]
                             },
                             {
-                                'component': 'VCol',
-                                'props': {
-                                    'cols': 12,
-                                    'md': 3
-                                },
-                                'content': [
-                                    {
-                                        'component': 'VSwitch',
-                                        'props': {
-                                            'model': 'skipverify',
-                                            'label': '跳过校验(仅QB有效)',
-                                        }
-                                    }
-                                ]
+                                'component': 'VCol', 'props': {'cols': 12, 'md': 4},
+                                'content': [{'component': 'VSwitch', 'props': {
+                                    'model': 'addhosttotag', 'label': '将站点名添加到标签中'
+                                }}]
                             },
                             {
-                                'component': 'VCol',
-                                'props': {
-                                    'cols': 12,
-                                    'md': 3
-                                },
-                                'content': [
-                                    {
-                                        'component': 'VSwitch',
-                                        'props': {
-                                            'model': 'auto_start',
-                                            'label': '自动开始(跳过校验有效)',
-                                        }
-                                    }
-                                ]
-                            },
-                            {
-                                'component': 'VCol',
-                                'props': {
-                                    'cols': 12,
-                                    'md': 3
-                                },
-                                'content': [
-                                    {
-                                        'component': 'VSwitch',
-                                        'props': {
-                                            'model': 'auto_category',
-                                            'label': '分类复用(仅QB有效)',
-                                        }
-                                    }
-                                ]
-                            },
-                            {
-                                'component': 'VCol',
-                                'props': {
-                                    'cols': 12,
-                                    'md': 3
-                                },
-                                'content': [
-                                    {
-                                        'component': 'VSwitch',
-                                        'props': {
-                                            'model': 'reuse_save_path',
-                                            'label': '沿用原种路径(仅QB有效)',
-                                        }
-                                    }
-                                ]
+                                'component': 'VCol', 'props': {'cols': 12, 'md': 4},
+                                'content': [{'component': 'VSwitch', 'props': {
+                                    'model': 'auto_category', 'label': '沿用原种分类（仅 qB）'
+                                }}]
                             }
                         ]
                     },
@@ -869,13 +870,13 @@ class IYUUAutoSeed(_PluginBase):
                                     {
                                         'component': 'VAlert',
                                         'props': {
-                                            'type': 'error',
+                                            'type': 'info',
                                             'variant': 'tonal'
                                         },
                                         'content': [
                                             {
                                                 'component': 'span',
-                                                'text': '注意：详细配置说明和注意事项请参考：'
+                                                'text': '辅种沿用原文件路径。请确保目标端能访问同一份文件。'
                                             },
                                             {
                                                 'component': 'a',
@@ -900,14 +901,12 @@ class IYUUAutoSeed(_PluginBase):
             }
         ], {
             "enabled": False,
-            "skipverify": False,
+            "manual_start": False,
             "onlyonce": False,
             "notify": False,
             "clearcache": False,
             "addhosttotag": False,
             "auto_category": False,
-            "auto_start": False,
-            "reuse_save_path": True,
             "cron": "",
             "dead_seed_protect_hours": 6,
             "dead_seed_clean": False,
@@ -927,9 +926,12 @@ class IYUUAutoSeed(_PluginBase):
         pass
 
     def __update_config(self):
+        if self._source_unavailable:
+            return
         self.update_config({
+            **getattr(self, "_saved_config", {}),
             "enabled": self._enabled,
-            "skipverify": self._skipverify,
+            "manual_start": self._manual_start,
             "onlyonce": self._onlyonce,
             "clearcache": self._clearcache,
             "cron": self._cron,
@@ -947,8 +949,6 @@ class IYUUAutoSeed(_PluginBase):
             "categoryafterseed": self._categoryafterseed,
             "addhosttotag": self._addhosttotag,
             "auto_category": self._auto_category,
-            "auto_start": self._auto_start,
-            "reuse_save_path": self._reuse_save_path,
             "size": self._size,
             "success_caches": self._success_caches,
             "error_caches": self._error_caches,
@@ -1807,6 +1807,8 @@ class IYUUAutoSeed(_PluginBase):
         self.cached = 0
         self.dead = 0
         self.skipped = 0
+        # 扫描范围与查重范围分离。站点指定的目标可以不在扫描列表中。
+        seen_sources = set()
         # 扫描下载器辅种
         for service in services.values():
             if self._iyuu_aborted:
@@ -1831,7 +1833,12 @@ class IYUUAutoSeed(_PluginBase):
                     return
                 # 获取种子hash
                 hash_str = self.__get_hash(torrent=torrent, dl_type=service.type)
+                if not hash_str:
+                    continue
+                hash_str = hash_str.lower()
                 completed_hashes_downloader.add(hash_str)
+                if hash_str in seen_sources or self.__cache_hit(self._success_caches, hash_str):
+                    continue
                 # 记录种子名称，站点 API 按标题换取下载凭证时使用
                 torrent_name = self.__get_torrent_name(torrent=torrent, dl_type=service.type)
                 if hash_str and torrent_name:
@@ -1855,15 +1862,12 @@ class IYUUAutoSeed(_PluginBase):
 
                 # 获取种子标签
                 torrent_labels = self.__get_label(torrent=torrent, dl_type=service.type)
-                if torrent_labels and self._nolabels:
-                    is_skip = False
-                    for label in self._nolabels.split(','):
-                        if label in torrent_labels:
-                            logger.info(f"种子 {hash_str} 含有不辅种标签 {label}，跳过 ...")
-                            is_skip = True
-                            break
-                    if is_skip:
-                        continue
+                if not source_allowed(torrent_labels, self._nolabels, self._labelsafterseed):
+                    continue
+                if service.type == "transmission" and (
+                    torrent.percent_done != 1 or torrent.total_size != getattr(torrent, "size_when_done", None)
+                ):
+                    continue
                 # 体积排除辅种
                 torrent_size = self.__get_torrent_size(torrent=torrent, dl_type=service.type) / 1024 / 1024 / 1024
                 if self._size and torrent_size < self._size:
@@ -1874,6 +1878,9 @@ class IYUUAutoSeed(_PluginBase):
                     logger.info(f"种子 {hash_str} 完成字节数与总体积不一致，跳过 ...")
                     continue
                 category = self.__get_category(torrent=torrent, dl_type=service.type) if self._auto_category else None
+                if not save_path:
+                    continue
+                seen_sources.add(hash_str)
                 hash_strs.append({
                     "hash": hash_str,
                     "save_path": save_path,
@@ -1900,7 +1907,8 @@ class IYUUAutoSeed(_PluginBase):
                                                  service=service,
                                                  completed_hashes_downloader=completed_hashes_downloader,
                                                  batch_index=i // chunk_size + 1,
-                                                 batch_total=total_batches) or {}
+                                                 batch_total=total_batches,
+                                                 route=self.__route) or {}
                     stats["batches"] += 1
                     stats["queried"] += len(chunk)
                     stats["returned"] += int(batch.get("returned") or 0)
@@ -2013,17 +2021,14 @@ class IYUUAutoSeed(_PluginBase):
             return
         self._is_recheck_running = True
         try:
-            auto_service = self.auto_service_info if self._auto_downloader else None
-            if auto_service:
-                # 检查指定下载器
-                self.check_recheck_service(auto_service)
-                return
-            # 未配置主辅分离或该下载器暂不可用时回退检查全部下载器，避免校验队列停摆
-            services = self.service_infos
-            if not services:
-                return
+            # 目标端可能不是扫描端，也不一定是主辅分离的默认端。
+            services = dict(self.service_infos or {})
+            for name, pending in list(self._recheck_torrents.items()):
+                if pending and name not in services:
+                    target = DownloaderHelper().get_service(name=name)
+                    if target and target.name == name and target.instance and not target.instance.is_inactive():
+                        services[name] = target
             for service in services.values():
-                # 需要检查的种子
                 self.check_recheck_service(service)
         finally:
             self._is_recheck_running = False
@@ -2057,8 +2062,13 @@ class IYUUAutoSeed(_PluginBase):
                     continue
                 if self.__can_seeding(torrent=torrent, dl_type=service.type):
                     # 暂停做种也可能只完成了勾选的文件。未确认整种完整时留队，不按已做种出队。
-                    if service.type == "qbittorrent" and not self.__qb_recheck_complete(torrent, downloader_obj):
-                        continue
+                    if service.type == "qbittorrent":
+                        if not self.__qb_recheck_complete(torrent, downloader_obj):
+                            continue
+                    else:
+                        files = downloader_obj.get_files(hash_str)
+                        if not files or not all(f.selected and f.completed == f.size for f in files):
+                            continue
                     can_seeding_torrents.append(hash_str)
                 elif self.__is_seeding(torrent=torrent, dl_type=service.type):
                     # 已在做种，无需再校验或开始，出队避免队列只增不减
@@ -2191,13 +2201,14 @@ class IYUUAutoSeed(_PluginBase):
 
     def __seed_torrents(self, hash_strs: list, service: ServiceInfo,
                         completed_hashes_downloader: set[str],
-                        batch_index: int = 0, batch_total: int = 0) -> dict:
+                        batch_index: int = 0, batch_total: int = 0, route=None) -> dict:
         """
         执行一批种子的辅种，排除当前下载器全部已完成种子。
 
         :param hash_strs: 本批次参与查询的源种子。
         :param service: 当前扫描的下载器服务。
         :param completed_hashes_downloader: 当前下载器中所有的已完成种子
+        :param route: 由扫描轮次传入的分流解析函数，单独处理时可直接指定目标服务。
         :param batch_index: 本批在该下载器内的批号，从 1 开始，0 表示调用方未提供
         :param batch_total: 该下载器本轮总批数
         :return: 本批统计：returned 可辅种条目数，empty 是否空批次（1/0）
@@ -2206,11 +2217,6 @@ class IYUUAutoSeed(_PluginBase):
         if not hash_strs:
             return empty_result
         logger.debug(f"下载器 {service.name} 开始查询辅种，数量：{len(hash_strs)} ...")
-        # 主辅分离时整批复用一个实例，避免逐种子重复获取，也避免实例为空时中断本批
-        auto_service = self.auto_service_info if self._auto_downloader else None
-        if self._auto_downloader and not auto_service:
-            logger.warning(f"主辅分离下载器 {self._auto_downloader} 不可用，本批 {len(hash_strs)} 个种子本轮跳过 ...")
-            return empty_result
         # 下载器中的本批次 Hashs
         hashs = [item.get("hash") for item in hash_strs]
         # 每个Hash的保存目录
@@ -2253,7 +2259,7 @@ class IYUUAutoSeed(_PluginBase):
         started = time.time()
         # 遍历
         for current_hash, seed_info in seed_list.items():
-            if not seed_info:
+            if not seed_info or current_hash not in save_paths:
                 continue
             seed_torrents = seed_info.get("torrent")
             if not isinstance(seed_torrents, list):
@@ -2282,20 +2288,18 @@ class IYUUAutoSeed(_PluginBase):
                     self.__skip("等待重试")
                     continue
                 # 同一原种只查一次。主辅分离时文件清单必须从原下载器读取。
-                target = auto_service or service
-                if self._reuse_save_path and service.type == target.type == "qbittorrent" and source_files is None:
+                if source_files is None:
                     try:
-                        files = service.instance.get_files(current_hash)
-                        source_files = {f["name"]: f["size"] for f in files or []}
+                        source_files = source_manifest(service.instance.get_files(current_hash))
                     except Exception as err:
-                        logger.warning(f"读取原种 {current_hash} 文件清单失败：{err}")
+                        logger.warning(f"读取原种文件清单失败：{type(err).__name__}")
                         source_files = {}
                     if not source_files:
                         self.__skip("原种文件清单不可用")
                         break
                 success = self.__download_torrent(seed=seed,
-                                                  service=target,
-                                                  source_files=source_files,
+                                                  service=service,
+                                                  source_files=source_files, route=route,
                                                   save_path=save_paths.get(current_hash),
                                                   save_category=save_category.get(current_hash))
                 if success:
@@ -2384,7 +2388,7 @@ class IYUUAutoSeed(_PluginBase):
     def __download(self, service: ServiceInfo, content: bytes,
                    save_path: str, save_category: str, site_name: str) -> Tuple[Optional[str], bool]:
 
-        torrent_tags = self._labelsafterseed.split(',')
+        torrent_tags = [tag.strip() for tag in self._labelsafterseed.split(',') if tag.strip()]
 
         # 辅种 tag 叠加站点名
         if self._addhosttotag:
@@ -2403,14 +2407,13 @@ class IYUUAutoSeed(_PluginBase):
             # 沿用原种保存路径：强制关闭 qB 自动种子管理(ATM)。
             # 开启自动分类管理时 ATM 会覆盖 save_path，辅种落到分类目录而非原种路径，
             # 原种文件不复用即表现为“文件丢失”。
-            force_reuse = bool(self._reuse_save_path)
             added, torrent_ids = service.instance.add_torrent(content=content,
                                                               download_dir=save_path,
                                                               is_paused=True,
                                                               tag=torrent_tags,
-                                                              category=None if force_reuse else save_category,
-                                                              is_skip_checking=self._skipverify,
-                                                              ignore_category_check=not force_reuse)
+                                                              category=None,
+                                                              is_skip_checking=False,
+                                                              ignore_category_check=False)
             if not added:
                 logger.error(f"{service.name} 下载任务添加失败")
                 return None, False
@@ -2425,7 +2428,7 @@ class IYUUAutoSeed(_PluginBase):
                 return None, True
             # 强制复用路径时分类未在添加时下发(ATM已关闭)，此处补设；
             # ATM 关闭下修改分类不会触发文件移动，save_path 保持不变
-            if force_reuse and save_category:
+            if save_category:
                 service.instance.set_torrent_category(hash_string=torrent_hash,
                                                       category=save_category)
             # 随机标签只用于定位本次添加的任务，定位完成后连同标签定义一起删除，避免在下载器标签栏累积
@@ -2511,7 +2514,7 @@ class IYUUAutoSeed(_PluginBase):
             logger.info(f"{label} {reason}，跳过取种")
 
     def __download_torrent(self, seed: dict, service: ServiceInfo, save_path: str, save_category: str,
-                           source_files: Optional[Dict[str, int]] = None):
+                           source_files: Optional[Dict[str, int]] = None, route=None):
         """
         下载种子
         torrent: {
@@ -2571,6 +2574,20 @@ class IYUUAutoSeed(_PluginBase):
             self.fail += 1
             logger.warning(f"{site_info.get('name')} 缺少目标 info_hash，跳过取种")
             return False
+        peers = []
+        source, original_path = service, save_path
+        if route:
+            try:
+                destination = route(site_info, service, save_path)
+            except Exception as exc:
+                logger.warning(f"读取站点分流失败：{type(exc).__name__}")
+                destination = None
+            if not destination:
+                self.__skip("下载器或复用路径不可用")
+                return False
+            service, save_path, peers = destination
+        if self.__peer_conflict(peers, target_hash):
+            return False
         downloader_obj = service.instance
         torrent_info = self.__lookup_torrents(service, target_hash)
         if torrent_info is None:
@@ -2578,7 +2595,8 @@ class IYUUAutoSeed(_PluginBase):
         if torrent_info:
             logger.info(f"{seed.get('info_hash')} 已在下载器中，跳过 ...")
             self.exist += 1
-            self.__adopt_recheck_torrents(service=service, torrent=torrent_info[0])
+            if not peers:
+                self.__adopt_recheck_torrents(service=service, torrent=torrent_info[0])
             return False
         # 站点流控：冷却中只跳过本轮，不原地等待，避免一站拖住整轮
         if not self.__site_cooldown_ready(site_domain):
@@ -2710,6 +2728,8 @@ class IYUUAutoSeed(_PluginBase):
             return False
         if not content and fallback:
             # 目标 hash 查不到，但同内容种子可能已按站点 hash 加过；再查一次避免每轮重复提交
+            if self.__peer_conflict(peers, fallback_hash):
+                return False
             existing = self.__lookup_torrents(service, fallback_hash)
             if existing is None:
                 return False
@@ -2768,6 +2788,20 @@ class IYUUAutoSeed(_PluginBase):
                 self.__skip("辅种文件清单不匹配")
                 return False
 
+        if route:
+            # 取种期间可能有其他客户端添加同一任务，按实际种子再次查重。
+            try:
+                latest = route(site_info, source, original_path)
+            except Exception:
+                latest = None
+            if not latest or latest[0].name != service.name or latest[1] != save_path:
+                self.__skip("目标下载器或路径已变更")
+                return False
+            service, save_path, peers = latest
+            downloader_obj = service.instance
+            actual_hash = self.__torrent_info_hash(content)
+            if not actual_hash or self.__peer_conflict([service, *peers], actual_hash):
+                return False
         # 添加下载，辅种任务默认暂停
         logger.info(f"{site_info.get('name')} 开始添加下载任务，种子：{seed.get('torrent_id')} ...")
         download_id, added = self.__download(service=service,
@@ -2775,6 +2809,9 @@ class IYUUAutoSeed(_PluginBase):
                                              save_path=save_path,
                                              save_category=save_category,
                                              site_name=site_info.get("name"))
+        if route and download_id and str(download_id).lower() != actual_hash:
+            self.__skip("添加回执与实际哈希不符，保持暂停")
+            return False
         if not download_id:
             # 下载失败
             if not added:
@@ -2791,19 +2828,10 @@ class IYUUAutoSeed(_PluginBase):
             self.success += 1
             self.__clear_site_failure(site_domain)
             self._site_ok.add(site_domain)
-            if service.type == "qbittorrent":
-                if self._skipverify:
-                    if self._auto_start:
-                        logger.info(f"{download_id} 跳过校验，开启自动开始，注意观察种子的完整性")
-                        self.__add_recheck_torrents(service, download_id)
-                    else:
-                        # 跳过校验
-                        logger.info(f"{download_id} 跳过校验，请自行检查手动开始任务...")
-                else:
-                    # 开始校验种子
-                    downloader_obj.recheck_torrents(ids=[download_id])
-                    self.__add_recheck_torrents(service, download_id)
-            else:
+            # 旧版勾选跳检且要求手动启动的任务仍保持停止。任何自动启动都先校验。
+            if downloader_obj.recheck_torrents(ids=[download_id]) is False:
+                logger.warning("下载器未接受校验，保持任务暂停")
+            elif not (service.type == "qbittorrent" and self._manual_start):
                 self.__add_recheck_torrents(service, download_id)
             # 下载成功
             logger.info(f"成功添加辅种下载，站点：{site_info.get('name')}，种子：{seed.get('info_hash')}")
@@ -2826,8 +2854,8 @@ class IYUUAutoSeed(_PluginBase):
         把此前已添加但未纳入校验轮询的辅种任务补回校验队列。
         必须匹配全部配置的辅种标签，避免仅凭“已整理”等通用标签认领普通任务。
         """
-        # 与新增任务保持一致，qB 跳过校验且要求手动开始时不补登。
-        if service.type == "qbittorrent" and self._skipverify and not self._auto_start:
+        # 配置为手动启动时不要补登旧任务。
+        if service.type == "qbittorrent" and self._manual_start:
             return
         try:
             hash_str = self.__get_hash(torrent=torrent, dl_type=service.type)
@@ -2912,7 +2940,7 @@ class IYUUAutoSeed(_PluginBase):
         """
         try:
             return torrent.get("state") in ["pausedUP", "stoppedUP"] if dl_type == "qbittorrent" \
-                else (torrent.status.stopped and torrent.percent_done == 1)
+                else (torrent.status.stopped and not torrent.status.checking and torrent.percent_done == 1)
         except Exception as e:
             logger.warning(f"获取种子做种状态失败：{e}")
             return False
